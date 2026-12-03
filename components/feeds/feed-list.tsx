@@ -41,11 +41,10 @@ export function FeedList({ onEdit, onRefresh }: FeedListProps) {
       setLoading(true)
       const response = await listFeeds()
       setFeeds(response.feeds)
-    } catch (error) {
-      console.error('Error fetching feeds:', error)
+    } catch (error: any) {
       toast({
         title: 'Error',
-        description: 'Failed to load threat feeds',
+        description: error?.message || 'Failed to load threat feeds',
         variant: 'destructive',
       })
     } finally {

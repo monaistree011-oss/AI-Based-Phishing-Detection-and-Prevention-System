@@ -620,7 +620,9 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Phishing Detection System running on http://0.0.0.0:${PORT}`);
-    warmupXynaxdevModels();
+    setTimeout(() => {
+      warmupXynaxdevModels();
+    }, 1200);
   });
 }
 

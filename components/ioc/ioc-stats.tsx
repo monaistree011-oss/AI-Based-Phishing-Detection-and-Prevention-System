@@ -1,31 +1,35 @@
 'use client'
 
-import { useState, useEffect } from 'react'
-import { Database, AlertTriangle, TrendingUp } from 'lucide-react'
+import { useState, useEffect, useCallback } from 'react'
+import { Database, AlertTriangle, RefreshCw, TrendingUp } from 'lucide-react'
 import { getIOCStats, type IOCStats as IOCStatsType } from '@/lib/api/ioc'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Spinner } from '@/components/ui/loading'
 import { Progress } from '@/components/ui/progress'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
 
 export function IOCStats() {
   const [stats, setStats] = useState<IOCStatsType | null>(null)
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+
+  const fetchStats = useCallback(async () => {
+    try {
+      setLoading(true)
+      setError(null)
+      const data = await getIOCStats()
+      setStats(data)
+    } catch (err: any) {
+      setError(err?.message || 'Unable to load IOC statistics')
+    } finally {
+      setLoading(false)
+    }
+  }, [])
 
   useEffect(() => {
-    const fetchStats = async () => {
-      try {
-        setLoading(true)
-        const data = await getIOCStats()
-        setStats(data)
-      } catch (error) {
-        console.error('Error fetching IOC stats:', error)
-      } finally {
-        setLoading(false)
-      }
-    }
-
     fetchStats()
-  }, [])
+  }, [fetchStats])
 
   if (loading) {
     return (
@@ -36,6 +40,20 @@ export function IOCStats() {
           </div>
         </CardContent>
       </Card>
+    )
+  }
+
+  if (error) {
+    return (
+      <Alert variant="destructive">
+        <AlertDescription className="flex items-center justify-between gap-3 flex-wrap">
+          <span>{error}</span>
+          <Button type="button" variant="outline" size="sm" onClick={fetchStats} className="gap-1.5 bg-background text-foreground">
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Retry</span>
+          </Button>
+        </AlertDescription>
+      </Alert>
     )
   }
 

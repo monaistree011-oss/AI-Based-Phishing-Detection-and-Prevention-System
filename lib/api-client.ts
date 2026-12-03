@@ -36,7 +36,16 @@ export function getApiBaseUrl(): string {
     if (stored) {
       const browserIsLocalhost =
         window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-      if (!isValidHttpUrl(stored) || (!browserIsLocalhost && isLocalhostUrl(stored))) {
+      let isStalePreviewHost = false;
+      try {
+        const parsedStored = new URL(stored);
+        isStalePreviewHost =
+          parsedStored.hostname.endsWith('.run.app') &&
+          parsedStored.origin !== window.location.origin;
+      } catch {
+        isStalePreviewHost = true;
+      }
+      if (!isValidHttpUrl(stored) || (!browserIsLocalhost && isLocalhostUrl(stored)) || isStalePreviewHost) {
         localStorage.removeItem('api_url');
       } else {
         return stored;
@@ -90,9 +99,9 @@ apiClient.interceptors.response.use(
     const retryCount = originalConfig._networkRetryCount || 0;
     const isNetworkFailure = !error.response && error.code !== 'ERR_CANCELED';
 
-    if (isNetworkFailure && retryCount < 2 && originalConfig.url) {
+    if (isNetworkFailure && retryCount < 4 && originalConfig.url) {
       const nextRetryCount = retryCount + 1;
-      const delayMs = nextRetryCount * 450;
+      const delayMs = nextRetryCount * 500;
       await new Promise((resolve) => setTimeout(resolve, delayMs));
       const retryConfig: RetriableAxiosRequestConfig = {
         ...originalConfig,

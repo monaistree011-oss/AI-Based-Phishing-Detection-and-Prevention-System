@@ -1,11 +1,13 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
+import { RefreshCw } from 'lucide-react'
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts'
 import { getChartData } from '@/lib/api/dashboard'
 import { ChartDataPoint } from '@/lib/types/api'
 import { ChartSkeleton } from '@/components/ui/loading'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
 import { ErrorBoundary } from '@/components/error-boundary'
 
 export default function ThreatChart() {
@@ -13,26 +15,25 @@ export default function ThreatChart() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
-  useEffect(() => {
-    const fetchChartData = async () => {
-      try {
-        setLoading(true)
-        setError(null)
-        const chartData = await getChartData(24)
-        setData(chartData)
-      } catch (err: any) {
-        setError(err.message || 'Failed to load chart data')
-        console.error('Error fetching chart data:', err)
-      } finally {
-        setLoading(false)
-      }
+  const fetchChartData = useCallback(async () => {
+    try {
+      setLoading(true)
+      setError(null)
+      const chartData = await getChartData(24)
+      setData(chartData)
+    } catch (err: any) {
+      setError(err?.message || 'Failed to load chart data')
+    } finally {
+      setLoading(false)
     }
+  }, [])
 
+  useEffect(() => {
     fetchChartData()
     // Refresh every 5 minutes
     const interval = setInterval(fetchChartData, 300000)
     return () => clearInterval(interval)
-  }, [])
+  }, [fetchChartData])
 
   return (
     <ErrorBoundary>
@@ -44,7 +45,13 @@ export default function ThreatChart() {
 
       {error && (
         <Alert className="mb-4">
-          <AlertDescription>{error}</AlertDescription>
+          <AlertDescription className="flex items-center justify-between gap-3 flex-wrap">
+            <span>{error}</span>
+            <Button type="button" variant="outline" size="sm" onClick={fetchChartData} className="gap-1.5">
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </Button>
+          </AlertDescription>
         </Alert>
       )}
 

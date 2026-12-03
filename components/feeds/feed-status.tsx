@@ -12,6 +12,7 @@ import { useToast } from '@/hooks/use-toast'
 export function FeedStatus() {
   const [syncing, setSyncing] = useState(false)
   const [status, setStatus] = useState<any>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const { toast } = useToast()
 
   useEffect(() => {
@@ -22,10 +23,11 @@ export function FeedStatus() {
 
   const fetchStatus = async () => {
     try {
+      setLoadError(null)
       const data = await getSyncStatus()
       setStatus(data)
-    } catch (error) {
-      console.error('Error fetching sync status:', error)
+    } catch (error: any) {
+      setLoadError(error?.message || 'Failed to load sync status')
     }
   }
 
@@ -96,6 +98,13 @@ export function FeedStatus() {
               <span className="text-sm text-muted-foreground">Total Feeds</span>
               <Badge variant="outline">{status.totalFeeds || 0}</Badge>
             </div>
+          </div>
+        ) : loadError ? (
+          <div className="flex items-center justify-between gap-3 py-2 text-sm text-muted-foreground">
+            <span>{loadError}</span>
+            <Button type="button" size="sm" variant="outline" onClick={fetchStatus}>
+              Retry
+            </Button>
           </div>
         ) : (
           <div className="flex items-center justify-center py-4">
