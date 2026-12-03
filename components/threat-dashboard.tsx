@@ -1,16 +1,16 @@
 'use client'
 
-import { useState, useEffect } from 'react'
-import { AlertTriangle, CheckCircle2, Clock, TrendingUp } from 'lucide-react'
+import { useState, useEffect, useCallback } from 'react'
+import { AlertTriangle, CheckCircle2, Clock, RefreshCw, TrendingUp } from 'lucide-react'
 import StatCard from '@/components/stat-card'
 import ThreatChart from '@/components/threat-chart'
 import RecentThreats from '@/components/recent-threats'
 import { getDashboardStats, getThreatDistribution } from '@/lib/api/dashboard'
 import { DashboardStats, ThreatDistribution } from '@/lib/types/api'
 import { StatCardSkeleton } from '@/components/ui/loading'
-import Link from 'next/link'
 import { ErrorBoundary } from '@/components/error-boundary'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
 import { QuickActions } from '@/components/dashboard/quick-actions'
 
 export default function ThreatDashboard() {
@@ -19,30 +19,29 @@ export default function ThreatDashboard() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        setLoading(true)
-        setError(null)
-        const [statsData, distributionData] = await Promise.all([
-          getDashboardStats(),
-          getThreatDistribution(),
-        ])
-        setStats(statsData)
-        setDistribution(distributionData)
-      } catch (err: any) {
-        setError(err.message || 'Failed to load dashboard data')
-        console.error('Error fetching dashboard data:', err)
-      } finally {
-        setLoading(false)
-      }
+  const fetchData = useCallback(async () => {
+    try {
+      setLoading(true)
+      setError(null)
+      const [statsData, distributionData] = await Promise.all([
+        getDashboardStats(),
+        getThreatDistribution(),
+      ])
+      setStats(statsData)
+      setDistribution(distributionData)
+    } catch (err: any) {
+      setError(err?.message || 'Failed to load dashboard data')
+    } finally {
+      setLoading(false)
     }
+  }, [])
 
+  useEffect(() => {
     fetchData()
     // Refresh every 60 seconds
     const interval = setInterval(fetchData, 60000)
     return () => clearInterval(interval)
-  }, [])
+  }, [fetchData])
 
   const statCards = stats ? [
     {
@@ -90,13 +89,12 @@ export default function ThreatDashboard() {
 
         {error && (
           <Alert variant="destructive">
-            <AlertDescription>
-              {error}
-              {' '}
-              <Link href="/settings" className="underline font-medium hover:text-destructive-foreground">
-                Check Settings
-              </Link>
-              {' '}to configure your API key and URL.
+            <AlertDescription className="flex items-center justify-between gap-3 flex-wrap">
+              <span>{error}</span>
+              <Button type="button" variant="outline" size="sm" onClick={fetchData} className="gap-1.5 bg-background text-foreground">
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry</span>
+              </Button>
             </AlertDescription>
           </Alert>
         )}

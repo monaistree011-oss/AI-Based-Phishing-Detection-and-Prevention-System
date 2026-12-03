@@ -1,5 +1,5 @@
 import { useState, useEffect, Suspense } from 'react';
-import { Shield, Database, FlaskConical, Rss, Plus, Settings as SettingsIcon, BookOpen } from 'lucide-react';
+import { Shield, Database, Rss, Plus, Settings as SettingsIcon, BookOpen } from 'lucide-react';
 import Link from 'next/link';
 import { usePathname, useSearchParams } from 'next/navigation';
 import { ThemeProvider } from '@/components/theme-provider';
@@ -20,10 +20,6 @@ import type {
   MultimodalProviderId,
   MultimodalProviderInfo,
 } from '@/lib/types/api';
-import { SandboxSubmit } from '@/components/sandbox/sandbox-submit';
-import { AnalysisStatus } from '@/components/sandbox/analysis-status';
-import { SandboxResults } from '@/components/sandbox/sandbox-results';
-import { SandboxList } from '@/components/sandbox/sandbox-list';
 import { IOCChecker } from '@/components/ioc/ioc-checker';
 import { IOCBulkChecker } from '@/components/ioc/ioc-bulk-checker';
 import { IOCSearch } from '@/components/ioc/ioc-search';
@@ -39,7 +35,6 @@ import { DisplaySettings } from '@/components/settings/display-settings';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/loading';
-import { SandboxAnalysis } from '@/lib/api/sandbox';
 import { ThreatFeed } from '@/lib/api/feeds';
 
 const TAB_ALIASES: Record<string, MultimodalMode> = {
@@ -63,8 +58,22 @@ function DetectionContent() {
   const [error, setError] = useState<string | null>(null);
   const [clearSignal, setClearSignal] = useState(0);
   const [providers, setProviders] = useState<MultimodalProviderInfo[]>([]);
-  const [selectedProvider, setSelectedProvider] = useState<MultimodalProviderId>('gemini');
-  const [selectedModel, setSelectedModel] = useState<string>('gemini-4-hydrogen');
+  const [selectedProvider, setSelectedProvider] = useState<MultimodalProviderId>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('ai_engine_provider') as MultimodalProviderId | null;
+      if (saved && ['gemini', 'huggingface', 'groq', 'openrouter', 'openai', 'ollama'].includes(saved)) {
+        return saved;
+      }
+    }
+    return 'gemini';
+  });
+  const [selectedModel, setSelectedModel] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('ai_engine_model');
+      if (saved?.trim()) return saved.trim();
+    }
+    return 'gemini-4-hydrogen';
+  });
   const [lastRequest, setLastRequest] = useState<{
     mode: MultimodalMode;
     query: string;
@@ -78,10 +87,13 @@ function DetectionContent() {
       .then((list) => {
         if (list.length > 0) {
           setProviders(list);
-          const preferred = list.find((p) => p.id === 'gemini' && p.configured) || list.find((p) => p.configured);
-          if (preferred) {
-            setSelectedProvider(preferred.id);
-            setSelectedModel(preferred.defaultModel);
+          const hasSaved = typeof window !== 'undefined' && Boolean(localStorage.getItem('ai_engine_provider'));
+          if (!hasSaved) {
+            const preferred = list.find((p) => p.id === 'gemini' && p.configured) || list.find((p) => p.configured);
+            if (preferred) {
+              setSelectedProvider(preferred.id);
+              setSelectedModel(preferred.defaultModel);
+            }
           }
         }
       })
@@ -186,6 +198,10 @@ function DetectionContent() {
         onSelectEngine={(provider, model) => {
           setSelectedProvider(provider);
           setSelectedModel(model);
+          if (typeof window !== 'undefined') {
+            localStorage.setItem('ai_engine_provider', provider);
+            localStorage.setItem('ai_engine_model', model);
+          }
         }}
       />
 
@@ -204,6 +220,19 @@ function DetectionContent() {
 function IOCSContent() {
   const searchParams = useSearchParams();
   const [activeTab, setActiveTab] = useState('check');
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  const rawType = searchParams?.get('type') as
+    | 'url'
+    | 'domain'
+    | 'ip'
+    | 'hash_md5'
+    | 'hash_sha1'
+    | 'hash_sha256'
+    | 'filename'
+    | 'email'
+    | null;
+  const rawValue = searchParams?.get('value') || undefined;
 
   useEffect(() => {
     const tab = searchParams?.get('tab');
@@ -211,6 +240,8 @@ function IOCSContent() {
       setActiveTab(tab);
     }
   }, [searchParams]);
+
+  const handleDatabaseUpdated = () => setRefreshKey((k) => k + 1);
 
   return (
     <div className="p-6 space-y-6">
@@ -227,7 +258,7 @@ function IOCSContent() {
         </div>
       </div>
 
-      <IOCStats />
+      <IOCStats key={refreshKey} />
 
       <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
         <TabsList className="grid w-full grid-cols-4">
@@ -237,87 +268,20 @@ function IOCSContent() {
           <TabsTrigger value="report">Report</TabsTrigger>
         </TabsList>
         <TabsContent value="check" className="mt-6">
-          <IOCChecker />
+          <IOCChecker
+            initialType={rawType || undefined}
+            initialValue={rawValue}
+            onDatabaseUpdated={handleDatabaseUpdated}
+          />
         </TabsContent>
         <TabsContent value="bulk" className="mt-6">
           <IOCBulkChecker />
         </TabsContent>
         <TabsContent value="search" className="mt-6">
-          <IOCSearch />
+          <IOCSearch refreshKey={refreshKey} />
         </TabsContent>
         <TabsContent value="report" className="mt-6">
-          <IOCReporter />
-        </TabsContent>
-      </Tabs>
-    </div>
-  );
-}
-
-function SandboxPageContent() {
-  const [selectedAnalysisId, setSelectedAnalysisId] = useState<string | null>(null);
-  const [completedAnalysis, setCompletedAnalysis] = useState<SandboxAnalysis | null>(null);
-
-  const handleSelectAnalysis = (id: string) => {
-    setCompletedAnalysis(null);
-    setSelectedAnalysisId(id);
-  };
-
-  const handleAnalysisNotFound = () => {
-    setSelectedAnalysisId(null);
-    setCompletedAnalysis(null);
-  };
-
-  return (
-    <div className="p-6 space-y-6">
-      <div>
-        <div className="flex items-center gap-3">
-          <FlaskConical className="w-8 h-8 text-primary" />
-          <div>
-            <h1 className="text-3xl font-bold text-foreground">Sandbox Analysis</h1>
-            <p className="text-muted-foreground mt-1">
-              Dynamic behavioral analysis of files and URLs
-            </p>
-          </div>
-        </div>
-      </div>
-
-      <Tabs defaultValue="submit" className="w-full">
-        <TabsList>
-          <TabsTrigger value="submit">Submit</TabsTrigger>
-          <TabsTrigger value="status">Status</TabsTrigger>
-          <TabsTrigger value="history">History</TabsTrigger>
-        </TabsList>
-        <TabsContent value="submit" className="space-y-6">
-          <SandboxSubmit onSubmissionSuccess={handleSelectAnalysis} />
-          {selectedAnalysisId && (
-            <AnalysisStatus
-              analysisId={selectedAnalysisId}
-              onComplete={setCompletedAnalysis}
-              onNotFound={handleAnalysisNotFound}
-            />
-          )}
-          {completedAnalysis && <SandboxResults analysis={completedAnalysis} />}
-        </TabsContent>
-        <TabsContent value="status" className="space-y-6">
-          {selectedAnalysisId ? (
-            <>
-              <AnalysisStatus
-                analysisId={selectedAnalysisId}
-                onComplete={setCompletedAnalysis}
-                onNotFound={handleAnalysisNotFound}
-              />
-              {completedAnalysis && <SandboxResults analysis={completedAnalysis} />}
-            </>
-          ) : (
-            <div className="text-center py-12">
-              <p className="text-muted-foreground">
-                No active analysis. Submit a file or URL to get started.
-              </p>
-            </div>
-          )}
-        </TabsContent>
-        <TabsContent value="history" className="space-y-6">
-          <SandboxList onSelectAnalysis={handleSelectAnalysis} />
+          <IOCReporter onDatabaseUpdated={handleDatabaseUpdated} />
         </TabsContent>
       </Tabs>
     </div>
@@ -428,14 +392,7 @@ function PageContent() {
   }
 
   if (pathname.startsWith('/monitoring')) {
-    return (
-      <>
-        <div className="px-6 pt-6">
-          <ApiKeyBanner />
-        </div>
-        <RealtimeMonitor />
-      </>
-    );
+    return <RealtimeMonitor />;
   }
 
   if (pathname.startsWith('/intelligence')) {
@@ -447,10 +404,6 @@ function PageContent() {
         <ThreatIntelligence />
       </>
     );
-  }
-
-  if (pathname.startsWith('/sandbox')) {
-    return <SandboxPageContent />;
   }
 
   if (pathname.startsWith('/iocs')) {

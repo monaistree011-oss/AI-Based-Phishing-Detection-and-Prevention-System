@@ -1,17 +1,55 @@
 import axios, { AxiosInstance, AxiosError, AxiosRequestConfig } from 'axios';
 import { ApiError } from './types/api';
 
-// Get API URL from env (build-time) or localStorage (runtime override)
 const DEFAULT_API_URL =
   process.env.NEXT_PUBLIC_API_URL ||
   (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000');
 
-export function getApiBaseUrl(): string {
-  if (typeof window !== 'undefined') {
-    const stored = localStorage.getItem('api_url');
-    if (stored?.trim()) return stored.trim();
+function isLocalhostUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  } catch {
+    return false;
+  }
+}
+
+function isValidHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function getSameOriginApiUrl(): string {
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin;
   }
   return DEFAULT_API_URL;
+}
+
+export function getApiBaseUrl(): string {
+  if (typeof window !== 'undefined') {
+    const stored = localStorage.getItem('api_url')?.trim();
+    if (stored) {
+      const browserIsLocalhost =
+        window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+      if (!isValidHttpUrl(stored) || (!browserIsLocalhost && isLocalhostUrl(stored))) {
+        localStorage.removeItem('api_url');
+      } else {
+        return stored;
+      }
+    }
+    return window.location.origin;
+  }
+  return DEFAULT_API_URL;
+}
+
+interface RetriableAxiosRequestConfig extends AxiosRequestConfig {
+  _networkRetryCount?: number;
+  _forceSameOrigin?: boolean;
 }
 
 // Create axios instance - baseURL set per-request via interceptor for runtime override
@@ -26,7 +64,8 @@ const apiClient: AxiosInstance = axios.create({
 // Request interceptor - Add auth token and runtime API URL override
 apiClient.interceptors.request.use(
   (config) => {
-    config.baseURL = getApiBaseUrl();
+    const reqConfig = config as RetriableAxiosRequestConfig;
+    config.baseURL = reqConfig._forceSameOrigin ? getSameOriginApiUrl() : getApiBaseUrl();
     if (typeof FormData !== 'undefined' && config.data instanceof FormData && config.headers) {
       delete config.headers['Content-Type'];
     }
@@ -41,12 +80,29 @@ apiClient.interceptors.request.use(
   }
 );
 
-// Response interceptor - Handle errors globally
+// Response interceptor - Auto-retry transient network drops & handle errors globally
 apiClient.interceptors.response.use(
   (response) => {
     return response;
   },
-  (error: AxiosError) => {
+  async (error: AxiosError) => {
+    const originalConfig = (error.config || {}) as RetriableAxiosRequestConfig;
+    const retryCount = originalConfig._networkRetryCount || 0;
+    const isNetworkFailure = !error.response && error.code !== 'ERR_CANCELED';
+
+    if (isNetworkFailure && retryCount < 2 && originalConfig.url) {
+      const nextRetryCount = retryCount + 1;
+      const delayMs = nextRetryCount * 450;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      const retryConfig: RetriableAxiosRequestConfig = {
+        ...originalConfig,
+        _networkRetryCount: nextRetryCount,
+        _forceSameOrigin: true,
+        baseURL: getSameOriginApiUrl(),
+      };
+      return apiClient.request(retryConfig);
+    }
+
     const apiError: ApiError = {
       error: 'Request failed',
       message: error.message,
@@ -54,48 +110,35 @@ apiClient.interceptors.response.use(
       details: error.response?.data,
     };
 
-    // Handle specific error cases
     if (error.response) {
-      // Server responded with error status
       const data = (error.response.data || {}) as any;
       apiError.error = data.error || 'Server error';
       apiError.message = data.message || data.error || error.message;
       apiError.details = data.details || data;
 
-      // Handle 401 Unauthorized - API key missing or invalid
       if (error.response.status === 401) {
         apiError.error = 'Authentication required';
         apiError.message = 'API key is missing or invalid. Please configure your API key.';
-        // Optionally clear invalid API key from localStorage
-        if (typeof window !== 'undefined') {
-          const storedKey = localStorage.getItem('api_key');
-          if (storedKey) {
-            console.warn('API key authentication failed. Consider updating your API key.');
-          }
-        }
       }
 
-      // Handle 403 Forbidden
       if (error.response.status === 403 && !data.error) {
         apiError.error = 'Access forbidden';
         apiError.message = 'You do not have permission to access this resource.';
       }
 
-      // Handle 404 Not Found
       if (error.response.status === 404 && !data.error) {
         apiError.error = 'Resource not found';
         apiError.message = 'The requested resource was not found.';
       }
 
-      // Handle 500+ Server errors without overwriting explicit backend errors
       if (error.response.status >= 500 && !data.error && !data.message) {
         apiError.error = 'Server error';
         apiError.message = 'The server encountered an error. Please try again later.';
       }
     } else if (error.request) {
-      // Request made but no response received
       apiError.error = 'Network error';
-      apiError.message = 'Unable to reach server. Please check your connection and ensure the API is running.';
+      apiError.message =
+        'Unable to reach server. Please check your connection and ensure the API is running.';
     }
 
     return Promise.reject(apiError);
@@ -106,12 +149,7 @@ apiClient.interceptors.response.use(
 export async function apiRequest<T>(
   config: AxiosRequestConfig
 ): Promise<T> {
-  try {
-    const response = await apiClient.request<T>(config);
-    return response.data;
-  } catch (error) {
-    throw error;
-  }
+  return (await apiClient.request<T>(config)).data;
 }
 
 // GET request helper

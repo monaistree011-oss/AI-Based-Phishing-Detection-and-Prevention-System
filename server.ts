@@ -33,8 +33,70 @@ const io = new SocketIOServer(httpServer, {
   transports: ['websocket', 'polling'],
 });
 
-function broadcastEvent(eventName: string, payload: Record<string, any>) {
+interface MonitoringEventRecord {
+  id: string;
+  type: 'detection' | 'blocked' | 'alert' | 'threat_detected' | 'url_analyzed' | 'email_analyzed';
+  message: string;
+  url?: string;
+  timestamp: string;
+  data?: Record<string, any>;
+}
+
+const recentLiveEvents: MonitoringEventRecord[] = [
+  {
+    id: 'evt-pipeline-boot',
+    type: 'detection',
+    message: 'Real-time multimodal detection pipeline online (NLP + URL GNN + Visual CNN + Hugging Face ONNX)',
+    timestamp: new Date().toISOString(),
+  },
+  ...store.getRecentThreats(6, 0).map((t, idx) => ({
+    id: `evt-seed-${t.id || idx}`,
+    type: (t.status === 'blocked' ? 'blocked' : 'threat_detected') as MonitoringEventRecord['type'],
+    message: `${t.type}: ${t.target} (${t.severity} severity · ${t.status})`,
+    url: t.target.startsWith('http') ? t.target : undefined,
+    timestamp: new Date(Date.now() - (idx + 1) * 120_000).toISOString(),
+    data: {
+      severity: t.severity,
+      status: t.status,
+      source: t.source,
+      confidenceScore: t.confidenceScore,
+    },
+  })),
+];
+
+function recordAndBroadcastEvent(
+  eventName: MonitoringEventRecord['type'],
+  payload: Record<string, any>
+) {
+  const entry: MonitoringEventRecord = {
+    id: String(payload.id || `evt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`),
+    type: eventName,
+    message: String(payload.message || `Event: ${eventName}`),
+    url: typeof payload.url === 'string' ? payload.url : undefined,
+    timestamp: String(payload.timestamp || new Date().toISOString()),
+    data: payload,
+  };
+
+  // Prepend and cap at 100 unique events
+  const filtered = recentLiveEvents.filter((e) => e.id !== entry.id);
+  recentLiveEvents.length = 0;
+  recentLiveEvents.push(entry, ...filtered.slice(0, 99));
+
   io.emit(eventName, payload);
+}
+
+function broadcastEvent(eventName: string, payload: Record<string, any>) {
+  const normalizedType: MonitoringEventRecord['type'] =
+    eventName === 'threat_detected' ||
+    eventName === 'url_analyzed' ||
+    eventName === 'email_analyzed' ||
+    eventName === 'blocked' ||
+    eventName === 'alert' ||
+    eventName === 'detection'
+      ? eventName
+      : 'detection';
+
+  recordAndBroadcastEvent(normalizedType, payload);
 }
 
 io.on('connection', (socket) => {
@@ -59,48 +121,12 @@ io.on('connection', (socket) => {
     socket.emit('pong', { timestamp: new Date().toISOString() });
   });
 
-  // Send initial welcome telemetry snapshot to newly connected monitoring clients
-  socket.emit('detection', {
-    id: `evt-init-${Date.now()}`,
-    message: 'Real-time multi-modal detection pipeline active (NLP + URL GNN + Visual CNN)',
-    timestamp: new Date().toISOString(),
+  // Replay recent monitoring history to newly connected clients
+  socket.emit('monitoring_history', {
+    events: recentLiveEvents,
+    connectedClients: io.engine.clientsCount,
   });
 });
-
-// Emit live background threat telemetry when at least 1 monitoring client is connected
-const liveTelemetrySamples = [
-  {
-    event: 'url_analyzed',
-    message: 'URL analyzed: https://paypa1-security-verify.tk/signin (blocked · 28ms)',
-    url: 'https://paypa1-security-verify.tk/signin',
-  },
-  {
-    event: 'blocked',
-    message: 'Blocked credential harvesting attempt from 185.220.101.47 via URL GNN classifier',
-  },
-  {
-    event: 'email_analyzed',
-    message: 'Email analyzed: RoBERTa NLP flagged high-urgency wire transfer lure (score 0.94)',
-  },
-  {
-    event: 'alert',
-    message: 'Alert: Homoglyph domain docusign-document-review.gq matched brand impersonation rule',
-  },
-];
-
-let telemetryCursor = 0;
-setInterval(() => {
-  if (io.engine.clientsCount > 0) {
-    const sample = liveTelemetrySamples[telemetryCursor % liveTelemetrySamples.length];
-    telemetryCursor += 1;
-    broadcastEvent(sample.event, {
-      id: `evt-live-${Date.now()}-${telemetryCursor}`,
-      message: sample.message,
-      url: sample.url,
-      timestamp: new Date().toISOString(),
-    });
-  }
-}, 9000);
 
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true }));
@@ -113,6 +139,21 @@ const upload = multer({
 // Health check
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+app.get('/api/v1/health', (_req, res) => {
+  res.json({
+    status: 'ok',
+    active: true,
+    providers: getAvailableProviders().map((p) => ({
+      id: p.id,
+      name: p.name,
+      configured: p.configured,
+      defaultModel: p.defaultModel,
+    })),
+    huggingface: getXynaxdevModelStatus(),
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // ---------------- Dashboard Routes ----------------
@@ -214,6 +255,12 @@ app.post('/api/v1/detect/text', (req, res) => {
     return res.status(400).json({ error: 'Validation failed', details: parsed.error.issues });
   }
   const result = store.analyzeDetection('text', parsed.data);
+  broadcastEvent('detection', {
+    id: `evt-txt-scan-${Date.now()}`,
+    message: `Text analyzed (${result.isThreat ? `THREAT · ${result.severity}` : 'Clean'}) in ${result.metadata.processingTimeMs}ms`,
+    timestamp: result.metadata.timestamp,
+    result,
+  });
   if (result.isThreat) {
     broadcastEvent('threat_detected', {
       id: `evt-txt-${Date.now()}`,
@@ -231,6 +278,12 @@ app.post('/api/v1/detect/sms', (req, res) => {
     return res.status(400).json({ error: 'Validation failed', details: parsed.error.issues });
   }
   const result = store.analyzeDetection('sms', parsed.data);
+  broadcastEvent('detection', {
+    id: `evt-sms-scan-${Date.now()}`,
+    message: `SMS analyzed (${result.isThreat ? `SMISHING · ${result.severity}` : 'Clean'}) in ${result.metadata.processingTimeMs}ms`,
+    timestamp: result.metadata.timestamp,
+    result,
+  });
   if (result.isThreat) {
     broadcastEvent('threat_detected', {
       id: `evt-sms-${Date.now()}`,
@@ -240,6 +293,33 @@ app.post('/api/v1/detect/sms', (req, res) => {
     });
   }
   return res.json(result);
+});
+
+// ---------------- Real-Time Monitoring Routes ----------------
+app.get('/api/v1/monitoring/events', (_req, res) => {
+  res.json({
+    events: recentLiveEvents,
+    connectedClients: io.engine.clientsCount,
+    status: 'operational',
+  });
+});
+
+app.post('/api/v1/monitoring/probe', (_req, res) => {
+  const probeUrl = 'https://github.com/login';
+  const result = store.analyzeDetection('url', { url: probeUrl });
+  broadcastEvent('url_analyzed', {
+    id: `evt-probe-${Date.now()}`,
+    url: probeUrl,
+    message: `Live pipeline health probe: ${probeUrl} verified (${result.isThreat ? `THREAT · ${result.severity}` : 'Safe'}) in ${result.metadata.processingTimeMs}ms`,
+    timestamp: result.metadata.timestamp,
+    result,
+  });
+  res.json({
+    ok: true,
+    probeUrl,
+    result,
+    connectedClients: io.engine.clientsCount,
+  });
 });
 
 const multimodalModeSchema = z.enum(['text', 'sms', 'emails', 'urls', 'script', 'images', 'chat']);
@@ -417,6 +497,30 @@ app.post('/api/v1/ioc/report', (req, res) => {
   return res.status(201).json(created);
 });
 
+const blockIOCSchema = z.object({
+  iocValue: z.string().min(1),
+  iocType: z.enum(iocTypes).optional(),
+  threatType: z.string().optional(),
+});
+
+app.post('/api/v1/ioc/block', (req, res) => {
+  const parsed = blockIOCSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Validation failed', details: parsed.error.issues });
+  }
+  const blocked = store.blockIOC(
+    parsed.data.iocValue,
+    parsed.data.iocType,
+    parsed.data.threatType
+  );
+  broadcastEvent('blocked', {
+    id: `evt-blk-ioc-${Date.now()}`,
+    message: `Blocked ${blocked.ioc.iocType}: ${blocked.ioc.iocValue} (${blocked.ioc.threatType})`,
+    timestamp: new Date().toISOString(),
+  });
+  return res.json(blocked);
+});
+
 app.get('/api/v1/ioc/stats', (_req, res) => {
   res.json(store.getIOCStats());
 });
@@ -490,70 +594,6 @@ app.post('/api/v1/sync/:feedId', (req, res) => {
   const result = store.syncFeed(req.params.feedId);
   if (!result) return res.status(404).json({ error: 'Feed not found' });
   return res.json(result);
-});
-
-// ---------------- Sandbox Routes ----------------
-app.get('/api/v1/sandbox/status', (_req, res) => {
-  res.json({
-    sandboxEnabled: true,
-    provider: 'integrated-behavioral-sandbox',
-  });
-});
-
-app.post('/api/v1/sandbox/analyze/file', upload.single('file'), (req, res) => {
-  if (!req.file) {
-    return res.status(400).json({ error: 'No file provided', message: 'Please provide a file in the request' });
-  }
-  const analysis = store.submitSandboxFile(req.file.originalname || 'unknown.bin', req.file.buffer, (done) => {
-    broadcastEvent(done.results?.malicious ? 'alert' : 'detection', {
-      id: `evt-sbx-${Date.now()}`,
-      message: `Sandbox completed for file "${done.target_name}": ${done.results?.malicious ? 'Malicious behavior detected' : 'Clean'}`,
-      timestamp: new Date().toISOString(),
-    });
-  });
-  return res.status(202).json({
-    analysis_id: analysis.analysis_id,
-    status: analysis.status,
-    message: 'File submitted for sandbox analysis',
-  });
-});
-
-app.post('/api/v1/sandbox/analyze/url', (req, res) => {
-  const { url } = req.body || {};
-  if (!url || typeof url !== 'string') {
-    return res.status(400).json({ error: 'Invalid URL', message: 'Please provide a valid URL' });
-  }
-  try {
-    new URL(url);
-  } catch {
-    return res.status(400).json({ error: 'Invalid URL format', message: 'Please provide a valid URL' });
-  }
-  const analysis = store.submitSandboxURL(url, (done) => {
-    broadcastEvent(done.results?.malicious ? 'alert' : 'detection', {
-      id: `evt-sbx-${Date.now()}`,
-      message: `Sandbox completed for URL "${done.target_name}": ${done.results?.malicious ? 'Malicious behavior detected' : 'Clean'}`,
-      timestamp: new Date().toISOString(),
-    });
-  });
-  return res.status(202).json({
-    analysis_id: analysis.analysis_id,
-    status: analysis.status,
-    message: 'URL submitted for sandbox analysis',
-  });
-});
-
-app.get('/api/v1/sandbox/analysis/:id', (req, res) => {
-  const analysis = store.getSandboxAnalysis(req.params.id);
-  if (!analysis) {
-    return res.status(404).json({ error: 'Analysis not found', message: `Analysis ${req.params.id} not found` });
-  }
-  return res.json(analysis);
-});
-
-app.get('/api/v1/sandbox/analyses', (req, res) => {
-  const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
-  const limit = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '20'), 10) || 20));
-  res.json(store.listSandboxAnalyses(page, limit));
 });
 
 // ---------------- Frontend Hosting (Vite Dev / Dist Prod) ----------------

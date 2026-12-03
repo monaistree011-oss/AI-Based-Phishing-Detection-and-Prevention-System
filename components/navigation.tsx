@@ -1,6 +1,6 @@
 'use client';
 
-import { Shield, Eye, Zap, Settings, LogOut, Search, FlaskConical, Database, Rss, BookOpen } from 'lucide-react'
+import { Shield, Eye, Zap, Settings, LogOut, Search, Database, Rss, BookOpen } from 'lucide-react'
 import { usePathname, useRouter } from 'next/navigation'
 import Link from 'next/link'
 
@@ -18,7 +18,6 @@ export default function Navigation({ activeTab, setActiveTab }: NavigationProps)
     { id: 'detection', label: 'Detection', icon: Search, path: '/detection' },
     { id: 'monitoring', label: 'Monitoring', icon: Eye, path: '/monitoring' },
     { id: 'intelligence', label: 'Threat Intelligence', icon: Zap, path: '/intelligence' },
-    { id: 'sandbox', label: 'Sandbox', icon: FlaskConical, path: '/sandbox' },
     { id: 'iocs', label: 'IOCs', icon: Database, path: '/iocs' },
     { id: 'feeds', label: 'Feeds', icon: Rss, path: '/feeds' },
     { id: 'docs', label: 'Documentation', icon: BookOpen, path: '/docs' },

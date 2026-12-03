@@ -132,7 +132,7 @@ const GROUP_LABELS: Array<{ id: DocTopic['group']; label: string }> = [
   { id: 'ai', label: 'AI Engine' },
   { id: 'multimodal', label: 'Multimodal AI' },
   { id: 'detection', label: 'ML Detection Engines' },
-  { id: 'platform', label: 'Sandbox, IOCs & Health' },
+  { id: 'platform', label: 'IOCs & Health' },
 ];
 
 const ERROR_REFERENCE: ErrorRow[] = [
@@ -144,7 +144,7 @@ const ERROR_REFERENCE: ErrorRow[] = [
   {
     code: 404,
     title: 'Not Found',
-    description: 'Requested sandbox analysis ID, threat feed ID, or resource does not exist.',
+    description: 'Requested threat feed ID or resource does not exist.',
   },
   {
     code: 429,
@@ -732,26 +732,29 @@ console.log(await res.json());`,
     }),
   },
   {
-    id: 'sandbox-ioc',
+    id: 'ioc-check',
     group: 'platform',
-    title: 'Sandbox Submission & IOC Lookup',
-    shortTitle: 'Sandbox & IOC Check',
+    title: 'IOC Reputation Lookup & Bulk Check',
+    shortTitle: 'POST /ioc/check',
     method: 'POST',
-    path: '/sandbox/analyze/url',
+    path: '/ioc/check',
     description:
-      'Submit a suspicious URL or file to the dynamic behavioral sandbox (returns HTTP 202 with analysis_id for polling GET /sandbox/analysis/:id) or query threat reputation via POST /ioc/check.',
+      'Query threat reputation for domains, URLs, IPs, file hashes, or email indicators via POST /ioc/check or batch up to 100 indicators via POST /ioc/bulk-check.',
     headers: [
-      { name: 'Content-Type', value: 'application/json', description: 'JSON payload for URL sandbox or IOC check.' },
+      { name: 'Content-Type', value: 'application/json', description: 'JSON payload containing iocType and iocValue.' },
     ],
     params: [
-      { name: 'url', type: 'string (URL)', required: true, description: 'Target URL to execute inside behavioral sandbox (/sandbox/analyze/url).' },
-      { name: 'iocType', type: 'enum', required: false, description: 'For /ioc/check: url, domain, ip, hash_md5, hash_sha1, hash_sha256, filename, email.' },
-      { name: 'iocValue', type: 'string', required: false, description: 'For /ioc/check: value to look up against threat intelligence stores.' },
+      { name: 'iocType', type: 'enum', required: true, description: 'Indicator type: url, domain, ip, hash_md5, hash_sha1, hash_sha256, filename, or email.' },
+      { name: 'iocValue', type: 'string', required: true, description: 'Indicator value to look up against threat intelligence stores.' },
     ],
     sampleResponse: {
-      analysis_id: 'sbx-7d2a9f10-4b3c-4e8a-912c-8a19d0f21c10',
-      status: 'pending',
-      message: 'URL submitted for sandbox analysis',
+      found: true,
+      iocType: 'domain',
+      iocValue: 'paypa1-security-verify.tk',
+      severity: 'critical',
+      threatType: 'Brand Impersonation',
+      confidence: 96,
+      sources: 7,
     },
     liveTest: {
       method: 'POST',
@@ -759,45 +762,24 @@ console.log(await res.json());`,
       body: { iocType: 'domain', iocValue: 'paypa1-security-verify.tk' },
     },
     buildSnippets: (baseUrl) => ({
-      curl: `# 1) Submit URL to Behavioral Sandbox
-curl -X POST "${baseUrl}/sandbox/analyze/url" \\
-  -H "Content-Type: application/json" \\
-  -d '{"url": "https://paypa1-security-verify.tk/signin"}'
-
-# 2) Check IOC Reputation
-curl -X POST "${baseUrl}/ioc/check" \\
+      curl: `curl -X POST "${baseUrl}/ioc/check" \\
   -H "Content-Type: application/json" \\
   -d '{"iocType": "domain", "iocValue": "paypa1-security-verify.tk"}'`,
       python: `import requests
 
-# Submit to Sandbox
-sbx = requests.post(
-    "${baseUrl}/sandbox/analyze/url",
-    json={"url": "https://paypa1-security-verify.tk/signin"},
-    timeout=10,
-).json()
-print("Sandbox ID:", sbx["analysis_id"])
-
-# Check IOC reputation
 ioc = requests.post(
     "${baseUrl}/ioc/check",
     json={"iocType": "domain", "iocValue": "paypa1-security-verify.tk"},
     timeout=10,
 ).json()
 print("IOC Match:", ioc)`,
-      javascript: `const sbx = await fetch("${baseUrl}/sandbox/analyze/url", {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ url: "https://paypa1-security-verify.tk/signin" }),
-}).then((r) => r.json());
-
-const ioc = await fetch("${baseUrl}/ioc/check", {
+      javascript: `const ioc = await fetch("${baseUrl}/ioc/check", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({ iocType: "domain", iocValue: "paypa1-security-verify.tk" }),
 }).then((r) => r.json());
 
-console.log({ sbx, ioc });`,
+console.log(ioc);`,
     }),
   },
   {

@@ -13,7 +13,11 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { TableSkeleton } from '@/components/ui/loading'
 import { formatDistanceToNow } from 'date-fns'
 
-export function IOCSearch() {
+interface IOCSearchProps {
+  refreshKey?: number
+}
+
+export function IOCSearch({ refreshKey = 0 }: IOCSearchProps = {}) {
   const [searchTerm, setSearchTerm] = useState('')
   const [iocType, setIocType] = useState<string>('all')
   const [severity, setSeverity] = useState<string>('all')
@@ -25,7 +29,7 @@ export function IOCSearch() {
     try {
       setLoading(true)
       const response = await searchIOCs({
-        search: searchTerm || undefined,
+        search: searchTerm.trim() || undefined,
         iocType: iocType && iocType !== 'all' ? iocType : undefined,
         severity: severity && severity !== 'all' ? (severity as any) : undefined,
         limit: 20,
@@ -41,7 +45,7 @@ export function IOCSearch() {
 
   useEffect(() => {
     handleSearch()
-  }, [page])
+  }, [page, iocType, severity, refreshKey])
 
   return (
     <Card>

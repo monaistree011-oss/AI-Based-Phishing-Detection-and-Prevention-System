@@ -195,6 +195,15 @@ function parseModelJsonResponse(rawText: string): Record<string, any> {
   }
 }
 
+function hasExternalProviderConfig(
+  provider: Exclude<MultimodalProviderId, 'gemini' | 'huggingface'>
+): boolean {
+  if (provider === 'groq') return Boolean(process.env.GROQ_API_KEY?.trim());
+  if (provider === 'openrouter') return Boolean(process.env.OPENROUTER_API_KEY?.trim());
+  if (provider === 'openai') return Boolean(process.env.OPENAI_API_KEY?.trim());
+  return Boolean(process.env.OLLAMA_BASE_URL?.trim());
+}
+
 async function callOpenAICompatibleProvider(params: {
   provider: Exclude<MultimodalProviderId, 'gemini' | 'huggingface'>;
   model: string;
@@ -211,51 +220,31 @@ async function callOpenAICompatibleProvider(params: {
 
   if (provider === 'groq') {
     apiKey = process.env.GROQ_API_KEY?.trim() || '';
-    if (!apiKey) {
-      throw new MultimodalApiError(
-        'Groq is not configured on the server. Add GROQ_API_KEY in Settings > Secrets or switch to Google Gemini.',
-        503,
-        'PROVIDER_NOT_CONFIGURED'
-      );
-    }
     endpoint = 'https://api.groq.com/openai/v1/chat/completions';
     providerLabel = 'Groq';
   } else if (provider === 'openrouter') {
     apiKey = process.env.OPENROUTER_API_KEY?.trim() || '';
-    if (!apiKey) {
-      throw new MultimodalApiError(
-        'OpenRouter is not configured on the server. Add OPENROUTER_API_KEY in Settings > Secrets or switch to Google Gemini.',
-        503,
-        'PROVIDER_NOT_CONFIGURED'
-      );
-    }
     endpoint = 'https://openrouter.ai/api/v1/chat/completions';
     providerLabel = 'OpenRouter';
     extraHeaders['HTTP-Referer'] = process.env.APP_URL || 'http://localhost:3000';
     extraHeaders['X-Title'] = 'Phishing Detection & Prevention System';
   } else if (provider === 'openai') {
     apiKey = process.env.OPENAI_API_KEY?.trim() || '';
-    if (!apiKey) {
-      throw new MultimodalApiError(
-        'OpenAI is not configured on the server. Add OPENAI_API_KEY in Settings > Secrets or switch to Google Gemini.',
-        503,
-        'PROVIDER_NOT_CONFIGURED'
-      );
-    }
     endpoint = 'https://api.openai.com/v1/chat/completions';
     providerLabel = 'OpenAI';
   } else {
     const baseUrl = process.env.OLLAMA_BASE_URL?.trim() || '';
-    if (!baseUrl) {
-      throw new MultimodalApiError(
-        'Custom / Ollama endpoint is not configured on the server. Add OLLAMA_BASE_URL in Settings > Secrets or switch to Google Gemini.',
-        503,
-        'PROVIDER_NOT_CONFIGURED'
-      );
-    }
     endpoint = `${baseUrl.replace(/\/$/, '')}/v1/chat/completions`;
     apiKey = process.env.OLLAMA_API_KEY?.trim() || 'ollama';
     providerLabel = 'Custom / Ollama';
+  }
+
+  if (!apiKey) {
+    throw new MultimodalApiError(
+      `${providerLabel || provider} is not configured on the server.`,
+      503,
+      'PROVIDER_NOT_CONFIGURED'
+    );
   }
 
   const userContent = image
@@ -582,7 +571,17 @@ function synthesizeHuggingFaceAssessment(params: {
     !mlSignals.targetUrl &&
     /\b(?:otp|one[- ]time|verification\s+code|security\s+code|passcode|pin)\b/i.test(query) &&
     !/\b(?:suspended|locked|click\s+here|urgent|penalty|fine|customs|fee)\b/i.test(query);
-  const isBenignCode = mode === 'script' && mlSignals.scores.script <= 0.1 && mlSignals.indicators.length === 0;
+  const isBenignCode =
+    mode === 'script' &&
+    mlSignals.scores.script <= 0.1 &&
+    mlSignals.scores.url <= 0.15 &&
+    mlSignals.indicators.length === 0;
+  const isBenignNoThreatSignals =
+    (mode === 'text' || mode === 'emails' || mode === 'sms') &&
+    mlSignals.indicators.length === 0 &&
+    mlSignals.scores.ensemble <= 0.1 &&
+    mlSignals.scores.url <= 0.1 &&
+    !/\b(?:seed\s*phrase|recovery\s*phrase|private\s*key|ssn|cvv)\b/i.test(query);
 
   let benignProb = 0.92;
   let phishingProb = 0.08;
@@ -592,21 +591,52 @@ function synthesizeHuggingFaceAssessment(params: {
     benignProb = 0.96;
     phishingProb = 0.04;
     malwareProb = 0;
-  } else if (urlModel && (mode === 'urls' || requestedModel === 'xynaxdev/ph5-url-distilbert')) {
+  } else if (mode === 'script' && mlSignals.scores.script >= 0.65) {
+    malwareProb = Number(Math.min(0.98, mlSignals.scores.script).toFixed(4));
+    phishingProb = Number((Math.max(0.01, (1 - malwareProb) * 0.25)).toFixed(4));
+    benignProb = Number(Math.max(0.01, 1 - malwareProb - phishingProb).toFixed(4));
+  } else if (urlModel && (mode === 'urls' || (requestedModel === 'xynaxdev/ph5-url-distilbert' && !textModel))) {
     const rawThreat = 1 - urlModel.probs.benign;
     if (mlSignals.scores.url <= 0.18 && mlSignals.indicators.length === 0 && rawThreat < 0.995) {
       benignProb = 0.88;
       phishingProb = 0.12;
     } else {
-      benignProb = Number((urlModel.probs.benign * 0.7 + (1 - mlSignals.scores.ensemble) * 0.3).toFixed(4));
-      phishingProb = Number((urlModel.probs.phishing * 0.7 + mlSignals.scores.url * 0.3).toFixed(4));
+      const combinedUrlRisk = Math.max(mlSignals.scores.url, mlSignals.scores.ensemble);
+      benignProb = Number((urlModel.probs.benign * 0.7 + (1 - combinedUrlRisk) * 0.3).toFixed(4));
+      phishingProb = Number((urlModel.probs.phishing * 0.7 + combinedUrlRisk * 0.3).toFixed(4));
       malwareProb = Number((urlModel.probs.malware || 0).toFixed(4));
     }
   } else if (textModel) {
-    const mlWeight = mlSignals.indicators.length > 0 ? 0.35 : 0.45;
-    const hfWeight = 1 - mlWeight;
-    benignProb = Number((textModel.probs.benign * hfWeight + (1 - mlSignals.scores.ensemble) * mlWeight).toFixed(4));
-    phishingProb = Number((textModel.probs.phishing * hfWeight + mlSignals.scores.ensemble * mlWeight).toFixed(4));
+    const hasStrongDeterministicThreat =
+      mlSignals.scores.ensemble >= 0.6 ||
+      mlSignals.scores.nlp >= 0.66 ||
+      mlSignals.scores.url >= 0.7 ||
+      mlSignals.scores.script >= 0.65 ||
+      mlSignals.indicators.some((ind) =>
+        [
+          'bec_financial_lure',
+          'homoglyph_attack',
+          'ip_literal_url',
+          'credential_exfiltration_hook',
+          'suspicious_shell_payload',
+          'obfuscated_eval_execution',
+        ].includes(ind)
+      );
+
+    if (isBenignNoThreatSignals && textModel.probs.phishing < 0.996) {
+      benignProb = Number(Math.max(0.76, textModel.probs.benign * 0.4 + 0.6).toFixed(4));
+      phishingProb = Number((1 - benignProb).toFixed(4));
+    } else if (hasStrongDeterministicThreat) {
+      const mlWeight = 0.82;
+      const hfWeight = 1 - mlWeight;
+      benignProb = Number((textModel.probs.benign * hfWeight + (1 - mlSignals.scores.ensemble) * mlWeight).toFixed(4));
+      phishingProb = Number((textModel.probs.phishing * hfWeight + mlSignals.scores.ensemble * mlWeight).toFixed(4));
+    } else {
+      const mlWeight = mlSignals.indicators.length > 0 ? 0.55 : 0.4;
+      const hfWeight = 1 - mlWeight;
+      benignProb = Number((textModel.probs.benign * hfWeight + (1 - mlSignals.scores.ensemble) * mlWeight).toFixed(4));
+      phishingProb = Number((textModel.probs.phishing * hfWeight + mlSignals.scores.ensemble * mlWeight).toFixed(4));
+    }
   } else {
     phishingProb = Number(mlSignals.scores.ensemble.toFixed(4));
     benignProb = Number((1 - phishingProb).toFixed(4));
@@ -742,7 +772,7 @@ export async function runMultimodalAnalysis(
           `Preliminary ML/heuristic threat signals: ${JSON.stringify(mlSignals)}\n` +
           (hfModels.length ? `Hugging Face xynaxdev/ph5 model predictions: ${JSON.stringify(hfModels)}` : '');
 
-        if (providerId === 'gemini') {
+        const runChatGemini = async () => {
           const ai = getGeminiClient();
           const res = await generateWithFallback(
             ai,
@@ -770,12 +800,72 @@ export async function runMultimodalAnalysis(
                 },
               },
             }),
-            requestedModel
+            providerId === 'gemini' ? requestedModel : undefined
           );
-          parsed = parseModelJsonResponse(res.response.text ?? '{}');
-          modelUsed = res.modelUsed;
-          providerLabel = 'Google Gemini';
-        } else {
+          return {
+            parsed: parseModelJsonResponse(res.response.text ?? '{}'),
+            modelUsed: res.modelUsed,
+          };
+        };
+
+        const runChatHfFallback = (labelSuffix: string) => {
+          const looksLikeUrl = Boolean(mlSignals.targetUrl);
+          const looksLikeScript =
+            /<script|eval\(|atob\(|fetch\(|powershell|function\s+/i.test(query);
+          const looksLikeQuestion =
+            !looksLikeUrl &&
+            !looksLikeScript &&
+            (/\?$/.test(query.trim()) ||
+              /^(?:hi|hello|hey|what|how|why|can|explain|help)\b/i.test(query.trim()));
+
+          if (looksLikeQuestion) {
+            return {
+              parsed: {
+                intent: 'chat',
+                reply:
+                  'Hugging Face xynaxdev/ph5 neural models and heuristic checks are active. Paste any suspicious URL, email, SMS, or script to analyze it in real time.',
+              },
+              modelUsed: 'xynaxdev/ph5-ensemble',
+              providerLabel: `Hugging Face (xynaxdev)${labelSuffix}`,
+            };
+          }
+
+          const assessed = synthesizeHuggingFaceAssessment({
+            mode: looksLikeUrl ? 'urls' : looksLikeScript ? 'script' : 'text',
+            query,
+            mlSignals,
+            hfModels,
+            requestedModel: 'xynaxdev/ph5-ensemble',
+          });
+          return {
+            parsed: {
+              intent: looksLikeUrl ? 'url_check' : looksLikeScript ? 'script_check' : 'text_message',
+              verdict: assessed.verdict,
+              benignProb: assessed.benignProb,
+              phishingProb: assessed.phishingProb,
+              malwareProb: assessed.malwareProb,
+              detectedUrl: mlSignals.targetUrl,
+              indicators: assessed.indicators,
+              explanation: assessed.explanation,
+            },
+            modelUsed: assessed.modelUsed,
+            providerLabel: `Hugging Face (xynaxdev)${labelSuffix}`,
+          };
+        };
+
+        if (providerId === 'gemini') {
+          try {
+            const gem = await runChatGemini();
+            parsed = gem.parsed;
+            modelUsed = gem.modelUsed;
+            providerLabel = 'Google Gemini';
+          } catch {
+            const hf = runChatHfFallback(' · Auto-Fallback');
+            parsed = hf.parsed;
+            modelUsed = hf.modelUsed;
+            providerLabel = hf.providerLabel;
+          }
+        } else if (hasExternalProviderConfig(providerId)) {
           const ext = await callOpenAICompatibleProvider({
             provider: providerId,
             model: requestedModel,
@@ -785,6 +875,18 @@ export async function runMultimodalAnalysis(
           parsed = ext.parsed;
           modelUsed = ext.modelUsed;
           providerLabel = ext.providerLabel;
+        } else {
+          try {
+            const gem = await runChatGemini();
+            parsed = gem.parsed;
+            modelUsed = gem.modelUsed;
+            providerLabel = `Google Gemini · Auto-Fallback (${providerMeta.name})`;
+          } catch {
+            const hf = runChatHfFallback(` · Auto-Fallback (${providerMeta.name})`);
+            parsed = hf.parsed;
+            modelUsed = hf.modelUsed;
+            providerLabel = hf.providerLabel;
+          }
         }
       }
 
@@ -916,18 +1018,7 @@ export async function runMultimodalAnalysis(
     let modelUsed = requestedModel;
     let providerLabel = providerMeta.name;
 
-    if (providerId === 'huggingface') {
-      const assessed = synthesizeHuggingFaceAssessment({
-        mode,
-        query,
-        mlSignals,
-        hfModels,
-        requestedModel,
-      });
-      parsed = assessed;
-      modelUsed = assessed.modelUsed;
-      providerLabel = 'Hugging Face (xynaxdev)';
-    } else if (providerId === 'gemini') {
+    const runTextGemini = async () => {
       const ai = getGeminiClient();
       const res = await generateWithFallback(
         ai,
@@ -955,12 +1046,44 @@ export async function runMultimodalAnalysis(
             },
           },
         }),
-        requestedModel
+        providerId === 'gemini' ? requestedModel : undefined
       );
-      parsed = parseModelJsonResponse(res.response.text ?? '{}');
-      modelUsed = res.modelUsed;
-      providerLabel = 'Google Gemini';
-    } else {
+      return {
+        parsed: parseModelJsonResponse(res.response.text ?? '{}'),
+        modelUsed: res.modelUsed,
+      };
+    };
+
+    if (providerId === 'huggingface') {
+      const assessed = synthesizeHuggingFaceAssessment({
+        mode,
+        query,
+        mlSignals,
+        hfModels,
+        requestedModel,
+      });
+      parsed = assessed;
+      modelUsed = assessed.modelUsed;
+      providerLabel = 'Hugging Face (xynaxdev)';
+    } else if (providerId === 'gemini') {
+      try {
+        const gem = await runTextGemini();
+        parsed = gem.parsed;
+        modelUsed = gem.modelUsed;
+        providerLabel = 'Google Gemini';
+      } catch {
+        const assessed = synthesizeHuggingFaceAssessment({
+          mode,
+          query,
+          mlSignals,
+          hfModels,
+          requestedModel: 'xynaxdev/ph5-ensemble',
+        });
+        parsed = assessed;
+        modelUsed = assessed.modelUsed;
+        providerLabel = 'Hugging Face (xynaxdev) · Auto-Fallback';
+      }
+    } else if (hasExternalProviderConfig(providerId)) {
       const ext = await callOpenAICompatibleProvider({
         provider: providerId,
         model: requestedModel,
@@ -970,6 +1093,24 @@ export async function runMultimodalAnalysis(
       parsed = ext.parsed;
       modelUsed = ext.modelUsed;
       providerLabel = ext.providerLabel;
+    } else {
+      try {
+        const gem = await runTextGemini();
+        parsed = gem.parsed;
+        modelUsed = gem.modelUsed;
+        providerLabel = `Google Gemini · Auto-Fallback (${providerMeta.name})`;
+      } catch {
+        const assessed = synthesizeHuggingFaceAssessment({
+          mode,
+          query,
+          mlSignals,
+          hfModels,
+          requestedModel: 'xynaxdev/ph5-ensemble',
+        });
+        parsed = assessed;
+        modelUsed = assessed.modelUsed;
+        providerLabel = `Hugging Face (xynaxdev) · Auto-Fallback (${providerMeta.name})`;
+      }
     }
 
     const rawVerdict = String(parsed.verdict || 'benign').toLowerCase();
@@ -1070,67 +1211,77 @@ async function analyzeImageWithProvider(params: {
   let providerLabel = 'Google Gemini';
 
   const hfVisionPromise = classifyImageWithXynaxdev(file.buffer);
-  const useGeminiVision = providerId === 'gemini' || providerId === 'huggingface';
 
-  if (useGeminiVision) {
-    const hfVision = await hfVisionPromise;
-    if (providerId === 'huggingface' && hfVision && !process.env.GEMINI_API_KEY?.trim()) {
-      parsed = {
-        verdict: hfVision.label === 'phishing' ? 'phishing' : 'benign',
-        benignProb: hfVision.probs.benign,
-        phishingProb: hfVision.probs.phishing,
-        ocr: '',
-        detectedBrand: '',
-        indicators: hfVision.label === 'phishing' ? ['visual_brand_impersonation'] : [],
-        explanation: `Classified via Hugging Face xynaxdev/ph5-image-resnet50 (${Math.round(hfVision.probs.phishing * 100)}% phishing confidence).`,
-      };
-      modelUsed = 'xynaxdev/ph5-image-resnet50';
-      providerLabel = 'Hugging Face (xynaxdev)';
-    } else {
-      const ai = getGeminiClient();
-      const res = await generateWithFallback(
-        ai,
-        (model) => ({
-          model,
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType: allowedMime,
-                  data: base64Data,
-                },
-              },
-              {
-                text: imagePrompt,
-              },
-            ],
-          },
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            systemInstruction: imageSystemInstruction,
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                verdict: { type: Type.STRING, description: 'benign | phishing' },
-                benignProb: { type: Type.NUMBER },
-                phishingProb: { type: Type.NUMBER },
-                ocr: { type: Type.STRING, description: 'Visible text extracted from image, or empty string if none.' },
-                detectedBrand: { type: Type.STRING, description: 'Impersonated brand name if detected, else empty string.' },
-                indicators: { type: Type.ARRAY, items: { type: Type.STRING } },
-                explanation: { type: Type.STRING },
-              },
-              required: ['verdict', 'benignProb', 'phishingProb', 'ocr', 'explanation'],
-            },
-          },
-        }),
-        providerId === 'huggingface' ? undefined : requestedModel
-      );
-      parsed = parseModelJsonResponse(res.response.text ?? '{}');
-      modelUsed = providerId === 'huggingface' ? `${res.modelUsed} + xynaxdev/ph5` : res.modelUsed;
-      providerLabel = providerId === 'huggingface' ? 'Hugging Face (xynaxdev) + Gemini Vision' : 'Google Gemini';
+  const extractNonMetadataImageUrls = (buf: Buffer): string[] => {
+    const ascii = buf.subarray(0, 128 * 1024).toString('latin1');
+    const matches = ascii.match(/https?:\/\/[a-z0-9.-]+\.[a-z]{2,}[^\s"'<>\x00-\x1f]{0,140}/gi) || [];
+    const metadataHosts = /(?:w3\.org|ns\.adobe\.com|adobe\.com|purl\.org|schema\.org|openxmlformats\.org|iptc\.org|creativecommons\.org|inkscape\.org)/i;
+    return Array.from(new Set(matches.filter((u) => !metadataHosts.test(u)))).slice(0, 5);
+  };
+
+  const buildImageFallbackAssessment = async (
+    hfVision: HuggingFaceModelPrediction | null,
+    label: string
+  ): Promise<{
+    parsed: Record<string, any>;
+    modelUsed: string;
+    providerLabel: string;
+  }> => {
+    const embeddedUrls = extractNonMetadataImageUrls(file.buffer);
+    const combinedContext = [query, ...embeddedUrls].filter(Boolean).join('\n').trim();
+    const contextSignals = combinedContext ? store.evaluateMultimodalSignals('text', combinedContext) : null;
+    const hfContextText = combinedContext ? await classifyTextWithXynaxdev(combinedContext) : null;
+
+    let benignProb = hfVision ? hfVision.probs.benign : 0.91;
+    let phishingProb = hfVision ? hfVision.probs.phishing : 0.09;
+    const indicators: string[] = [];
+
+    if (hfVision && hfVision.label === 'phishing') {
+      indicators.push('visual_brand_impersonation');
     }
-  } else {
+
+    if (contextSignals) {
+      const strongContextThreat =
+        contextSignals.scores.ensemble >= 0.58 ||
+        contextSignals.scores.url >= 0.68 ||
+        contextSignals.scores.nlp >= 0.7;
+
+      if (strongContextThreat) {
+        const contextRisk = Math.max(
+          contextSignals.scores.ensemble,
+          hfContextText ? hfContextText.probs.phishing : 0
+        );
+        phishingProb = Number(Math.max(phishingProb, contextRisk, 0.78).toFixed(4));
+        benignProb = Number((1 - phishingProb).toFixed(4));
+        indicators.push(...contextSignals.indicators);
+      }
+    }
+
+    const verdict = phishingProb > benignProb ? 'phishing' : 'benign';
+    const explanation = hfVision
+      ? `Classified as ${verdict} via Hugging Face xynaxdev/ph5-image-resnet50 (${Math.round(phishingProb * 100)}% phishing risk).${
+          indicators.length ? ` Matched signals: ${Array.from(new Set(indicators)).join(', ')}.` : ''
+        }`
+      : verdict === 'phishing'
+        ? `Classified as phishing (${Math.round(phishingProb * 100)}% risk) based on extracted context and URL indicators: ${Array.from(new Set(indicators)).join(', ')}.`
+        : `No phishing URLs, deceptive credential lures, or malicious context detected in the uploaded image (${file.originalname || 'image'}, ${Math.max(1, Math.round(file.buffer.length / 1024))} KB).`;
+
+    return {
+      parsed: {
+        verdict,
+        benignProb,
+        phishingProb,
+        ocr: embeddedUrls.join(' '),
+        detectedBrand: '',
+        indicators: verdict === 'benign' ? [] : Array.from(new Set(indicators)),
+        explanation,
+      },
+      modelUsed: hfVision ? 'xynaxdev/ph5-image-resnet50' : 'xynaxdev/ph5-visual-heuristic',
+      providerLabel: label,
+    };
+  };
+
+  if (providerId !== 'gemini' && providerId !== 'huggingface' && hasExternalProviderConfig(providerId)) {
     const ext = await callOpenAICompatibleProvider({
       provider: providerId,
       model: requestedModel,
@@ -1141,6 +1292,75 @@ async function analyzeImageWithProvider(params: {
     parsed = ext.parsed;
     modelUsed = ext.modelUsed;
     providerLabel = ext.providerLabel;
+  } else {
+    const hfVision = await hfVisionPromise;
+    if (providerId === 'huggingface' && hfVision) {
+      const fb = await buildImageFallbackAssessment(hfVision, 'Hugging Face (xynaxdev)');
+      parsed = fb.parsed;
+      modelUsed = fb.modelUsed;
+      providerLabel = fb.providerLabel;
+    } else {
+      try {
+        const ai = getGeminiClient();
+        const res = await generateWithFallback(
+          ai,
+          (model) => ({
+            model,
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: allowedMime,
+                    data: base64Data,
+                  },
+                },
+                {
+                  text: imagePrompt,
+                },
+              ],
+            },
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              systemInstruction: imageSystemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  verdict: { type: Type.STRING, description: 'benign | phishing' },
+                  benignProb: { type: Type.NUMBER },
+                  phishingProb: { type: Type.NUMBER },
+                  ocr: { type: Type.STRING, description: 'Visible text extracted from image, or empty string if none.' },
+                  detectedBrand: { type: Type.STRING, description: 'Impersonated brand name if detected, else empty string.' },
+                  indicators: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  explanation: { type: Type.STRING },
+                },
+                required: ['verdict', 'benignProb', 'phishingProb', 'ocr', 'explanation'],
+              },
+            },
+          }),
+          providerId === 'gemini' ? requestedModel : undefined
+        );
+        parsed = parseModelJsonResponse(res.response.text ?? '{}');
+        modelUsed = providerId === 'huggingface' ? `${res.modelUsed} + xynaxdev/ph5` : res.modelUsed;
+        providerLabel =
+          providerId === 'huggingface'
+            ? 'Hugging Face (xynaxdev) + Gemini Vision'
+            : providerId === 'gemini'
+              ? 'Google Gemini'
+              : `Google Gemini · Auto-Fallback (${providerId})`;
+      } catch {
+        const fallbackLabel =
+          providerId === 'huggingface'
+            ? 'Hugging Face (xynaxdev)'
+            : providerId === 'gemini'
+              ? 'Hugging Face (xynaxdev) · Auto-Fallback'
+              : `Hugging Face (xynaxdev) · Auto-Fallback (${providerId})`;
+        const fb = await buildImageFallbackAssessment(hfVision, fallbackLabel);
+        parsed = fb.parsed;
+        modelUsed = fb.modelUsed;
+        providerLabel = fb.providerLabel;
+      }
+    }
   }
 
   const hfVision = await hfVisionPromise;

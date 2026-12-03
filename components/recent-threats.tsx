@@ -1,12 +1,13 @@
 'use client'
 
-import { useState, useEffect } from 'react'
-import { AlertTriangle, CheckCircle2, Clock, Shield } from 'lucide-react'
+import { useState, useEffect, useCallback } from 'react'
+import { CheckCircle2, Clock, RefreshCw, Shield } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { getRecentThreats } from '@/lib/api/dashboard'
 import { Threat } from '@/lib/types/api'
 import { ThreatRowSkeleton } from '@/components/ui/loading'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
 import { ErrorBoundary } from '@/components/error-boundary'
 
 export default function RecentThreats() {
@@ -14,26 +15,25 @@ export default function RecentThreats() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
-  const fetchThreats = async () => {
+  const fetchThreats = useCallback(async () => {
     try {
       setLoading(true)
       setError(null)
       const data = await getRecentThreats(10, 0)
       setThreats(data)
     } catch (err: any) {
-      setError(err.message || 'Failed to load threats')
-      console.error('Error fetching threats:', err)
+      setError(err?.message || 'Failed to load threats')
     } finally {
       setLoading(false)
     }
-  }
+  }, [])
 
   useEffect(() => {
     fetchThreats()
     // Auto-refresh every 30 seconds
     const interval = setInterval(fetchThreats, 30000)
     return () => clearInterval(interval)
-  }, [])
+  }, [fetchThreats])
 
   const getSeverityColor = (severity: string) => {
     switch (severity) {
@@ -66,8 +66,14 @@ export default function RecentThreats() {
       <div className="bg-card rounded-lg border border-border p-6">
       <h3 className="text-lg font-semibold text-foreground mb-4">Recent Threats</h3>
       {error && (
-        <Alert className="mb-4">
-          <AlertDescription>{error}</AlertDescription>
+        <Alert className="mb-4" variant="destructive">
+          <AlertDescription className="flex items-center justify-between gap-3 flex-wrap">
+            <span>{error}</span>
+            <Button type="button" variant="outline" size="sm" onClick={fetchThreats} className="gap-1.5 bg-background text-foreground">
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </Button>
+          </AlertDescription>
         </Alert>
       )}
       <div className="overflow-x-auto">

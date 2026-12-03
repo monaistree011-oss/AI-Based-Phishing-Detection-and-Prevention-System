@@ -37,6 +37,22 @@ export async function getMultimodalProviders(): Promise<MultimodalProviderInfo[]
   return data.providers || [];
 }
 
+export interface HuggingFaceModelStatusItem {
+  repoId: string;
+  url: string;
+  task: string;
+  runtime: 'onnx-local' | 'hf-inference-router';
+  status: 'ready' | 'loading' | 'requires_hf_token' | 'error';
+  error?: string;
+}
+
+export async function getHuggingFaceModelStatus(): Promise<{
+  namespace: string;
+  models: HuggingFaceModelStatusItem[];
+}> {
+  return apiGet('/api/v1/huggingface/status');
+}
+
 /**
  * Analyze suspicious messages, links, scripts, or screenshots using multimodal deep learning & AI reasoning
  */

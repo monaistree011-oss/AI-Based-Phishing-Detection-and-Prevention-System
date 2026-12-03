@@ -38,36 +38,6 @@ export interface StoredFeed {
   updatedAt: string;
 }
 
-export interface StoredSandboxAnalysis {
-  analysis_id: string;
-  status: 'pending' | 'running' | 'completed' | 'failed';
-  analysis_type: 'file' | 'url';
-  target_name: string;
-  submitted_at: string;
-  started_at?: string;
-  completed_at?: string;
-  sandbox_provider: string;
-  sandbox_job_id: string;
-  results?: {
-    summary: string;
-    malicious: boolean;
-    score: number;
-    network: {
-      connections: Array<{ destination: string; port: number; protocol: string; reputation?: string }>;
-      dns_queries?: string[];
-    };
-    filesystem: Array<{ path: string; action: string }>;
-    processes: Array<{ name: string; pid: number; command?: string }>;
-  };
-  threat_id?: string;
-  threat?: {
-    id: string;
-    threat_type: string;
-    severity: 'critical' | 'high' | 'medium' | 'low';
-    confidence_score: number;
-  };
-}
-
 const KNOWN_BRANDS = [
   'paypal',
   'microsoft',
@@ -126,14 +96,15 @@ const URL_SHORTENERS = new Set([
 ]);
 
 const URGENCY_PATTERNS = [
-  /urgent|immediately|action required|within 24 hours|within 48 hours/i,
+  /\b(?:urgent|urgently|immediate(?:ly)?|action required|within 24 hours|within 48 hours)\b/i,
   /account (?:suspended|locked|compromised|restricted|disabled|terminated)/i,
   /verify your (?:account|identity|billing|payment|credentials|password)/i,
   /unauthorized (?:login|access|transaction|activity)/i,
   /click (?:here|below|the link) (?:immediately|now|to verify|to confirm)/i,
-  /wire transfer|gift card|crypto wallet|seed phrase|bitcoin payment/i,
+  /\b(?:seed phrase|recovery phrase|private key)\b/i,
   /password (?:expired|expires|reset required)|mfa (?:reset|bypass|disabled)/i,
   /invoice overdue|tax refund|irs notice|payroll update/i,
+  /\b(?:unpaid\s+(?:customs|shipping|delivery|postage|toll)\s+fee|customs\s+fee|package\s+(?:held|on\s+hold|suspended)|redelivery\s+fee|unpaid\s+toll)\b/i,
   /congratulations.*(?:won|prize|lottery|reward)/i,
 ];
 
@@ -227,25 +198,55 @@ function getRegistrableSld(host: string): string {
 }
 
 function hasCredentialSolicitation(text: string, extractedUrlsCount: number): boolean {
+  const nonUrlText = text.replace(/https?:\/\/\S+/gi, ' ').trim();
   const isDefensiveOtp =
-    /(?:never|do not|don't)\s+share\s+(?:this|your)?\s*(?:code|otp|pin)/i.test(text) &&
+    /(?:never|do not|don't)\s+share\s+(?:this|your)?\s*(?:code|otp|pin)/i.test(nonUrlText) &&
     extractedUrlsCount === 0;
   if (isDefensiveOtp) return false;
 
-  if (/\b(?:ssn|cvv|routing number|seed phrase|pin code)\b/i.test(text)) {
+  if (/\b(?:ssn|cvv|routing number|seed phrase|pin code)\b/i.test(nonUrlText)) {
     return true;
   }
   if (
     /(?:enter|confirm|verify|submit|provide|send|update|reset|re-?enter)\s+(?:your\s+)?(?:password|login|credentials|2fa|otp|account)/i.test(
-      text
+      nonUrlText
     )
   ) {
     return true;
   }
-  if (extractedUrlsCount > 0 && /\b(?:password|login|2fa|otp|credentials)\b/i.test(text)) {
+  if (extractedUrlsCount > 0 && /\b(?:password|login|2fa|otp|credentials)\b/i.test(nonUrlText)) {
     return true;
   }
   return false;
+}
+
+function hasBecFinancialCoercion(text: string): boolean {
+  const cleaned = text.replace(/https?:\/\/\S+/gi, ' ').trim();
+  if (!cleaned) return false;
+
+  const hasFinancialVehicle =
+    /\b(?:gift\s*cards?|apple\s*cards?|itunes\s*cards?|steam\s*cards?|google\s*play\s*cards?|wire\s*transfer|bank\s*transfer|ach\s*transfer|direct\s*deposit|routing\s*number|crypto\s*wallet|bitcoin\s*payment|usdt|eth\s*wallet)\b/i.test(
+      cleaned
+    );
+  if (!hasFinancialVehicle) return false;
+
+  const hasSecrecyOrMeeting =
+    /\b(?:keep\s+(?:this\s+)?(?:confidential|between\s+us|quiet|secret)|confidential|discreet|in\s+a\s+(?:meeting|conference)|cannot\s+(?:talk|take\s+calls)|unable\s+to\s+talk|busy\s+right\s+now)\b/i.test(
+      cleaned
+    );
+  const hasCoerciveAction =
+    /\b(?:buy|purchase|get|grab|pick\s+up|process|initiate|execute|change|update|divert|send)\b[\s\S]{0,60}\b(?:gift\s*cards?|cards?|codes?|pins?|wire|transfer|funds|payment|routing|direct\s*deposit|wallet)\b/i.test(
+      cleaned
+    ) ||
+    /\b(?:send|email|text|reply\s+with|photo(?:graph)?|scratch\s+off)\b[\s\S]{0,40}\b(?:the\s+)?(?:codes?|pins?|numbers?|receipt)\b/i.test(
+      cleaned
+    );
+  const hasUrgency =
+    /\b(?:urgent|urgently|immediately|asap|right\s+away|right\s+now|as\s+soon\s+as\s+possible|today|before\s+(?:noon|eod|closing|payroll))\b/i.test(
+      cleaned
+    );
+
+  return hasSecrecyOrMeeting || (hasCoerciveAction && hasUrgency);
 }
 
 function hoursAgoIso(hours: number): string {
@@ -263,11 +264,38 @@ function formatRelativeTime(isoDate: string): string {
   return `${days} day${days === 1 ? '' : 's'} ago`;
 }
 
+function normalizeHostOrDomain(rawValue: string): string {
+  const trimmed = rawValue.trim().toLowerCase();
+  if (!trimmed) return '';
+  if (trimmed.includes('@') && !trimmed.includes('://')) {
+    const afterAt = trimmed.split('@').pop() || '';
+    return afterAt.split('/')[0].split(':')[0].replace(/^www\./, '');
+  }
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    return parsed.hostname.toLowerCase().replace(/^www\./, '');
+  } catch {
+    return trimmed
+      .replace(/^https?:\/\//i, '')
+      .split('/')[0]
+      .split('?')[0]
+      .split(':')[0]
+      .replace(/^www\./, '');
+  }
+}
+
 export class PhishingDetectionStore {
   private threats: Array<Threat & { createdAtMs: number; category: keyof ThreatDistribution }> = [];
   private iocs: StoredIOC[] = [];
   private feeds: StoredFeed[] = [];
-  private sandboxAnalyses: Map<string, StoredSandboxAnalysis> = new Map();
+  private blockedValues: Set<string> = new Set([
+    'paypa1-security-verify.tk',
+    'micros0ft-support.xyz',
+    'login-office365-mfa.click',
+    'chase-verify-alert.ml',
+    'github-oauth-verify.work',
+  ]);
   private detectionCache: Map<string, { result: DetectionResult; expiresAt: number }> = new Map();
   private hourlyCounts: number[] = [];
   private totalScanned = 1842;
@@ -592,53 +620,12 @@ export class PhishingDetectionStore {
         name: 'SOC Analyst User Submissions',
         feedType: 'user_submitted',
         syncIntervalMinutes: 10,
-        isActive: false,
+        isActive: true,
         lastSyncAt: hoursAgoIso(4),
         createdAt: hoursAgoIso(120),
         updatedAt: hoursAgoIso(4),
       },
     ];
-
-    const seedSandboxId = 'sbx-9001-a1b2c3d4';
-    this.sandboxAnalyses.set(seedSandboxId, {
-      analysis_id: seedSandboxId,
-      status: 'completed',
-      analysis_type: 'url',
-      target_name: 'https://paypa1-security-verify.tk/signin',
-      submitted_at: hoursAgoIso(1.5),
-      started_at: hoursAgoIso(1.49),
-      completed_at: hoursAgoIso(1.48),
-      sandbox_provider: 'integrated-behavioral-sandbox',
-      sandbox_job_id: 'job-9001',
-      threat_id: 'thr-1000',
-      threat: {
-        id: 'thr-1000',
-        threat_type: 'url_spoofing',
-        severity: 'critical',
-        confidence_score: 0.96,
-      },
-      results: {
-        summary:
-          'Dynamic browser instrumentation detected credential form harvesting targeting PayPal login elements, outbound exfiltration POST to 185.220.101.47, and two obfuscated JavaScript redirects.',
-        malicious: true,
-        score: 94,
-        network: {
-          connections: [
-            { destination: '185.220.101.47', port: 443, protocol: 'HTTPS', reputation: 'malicious' },
-            { destination: 'paypa1-security-verify.tk', port: 443, protocol: 'HTTPS', reputation: 'malicious' },
-          ],
-          dns_queries: ['paypa1-security-verify.tk', 'cdn-static-verify.xyz'],
-        },
-        filesystem: [
-          { path: '/tmp/sandbox/dom_snapshot_login.html', action: 'created' },
-          { path: '/tmp/sandbox/harvest_script_obf.js', action: 'written' },
-        ],
-        processes: [
-          { name: 'chromium-headless', pid: 4120, command: '--no-sandbox --dump-dom' },
-          { name: 'network-tap-sensor', pid: 4135, command: '--capture-tls-sni' },
-        ],
-      },
-    });
   }
 
   // ---- Dashboard ----
@@ -757,6 +744,11 @@ export class PhishingDetectionStore {
         indicators.push('credential_solicitation');
       }
 
+      if (hasBecFinancialCoercion(textContent)) {
+        nlpScore += 0.56;
+        indicators.push('bec_financial_lure');
+      }
+
       if (/reply-to:|spf=fail|dkim=fail|dmarc=fail|return-path:/i.test(textContent)) {
         nlpScore += 0.25;
         indicators.push('email_header_auth_mismatch');
@@ -785,6 +777,10 @@ export class PhishingDetectionStore {
       indicators.push(...urlAnalysis.indicators);
       if (textContent.trim().length > 0 && urlScore >= 0.3) {
         nlpScore = Math.min(0.99, nlpScore + 0.1);
+      }
+      if (urlAnalysis.indicators.includes('url_shortener_redirect') && nlpScore >= 0.25) {
+        nlpScore = Math.min(0.99, nlpScore + 0.28);
+        indicators.push('smishing_shortener_lure');
       }
     }
 
@@ -833,11 +829,18 @@ export class PhishingDetectionStore {
       weightedSum += urlScore * weights.url;
       totalWeight += weights.url;
     }
-    if (visualScore > 0) {
+    if (visualScore >= 0.3) {
       weightedSum += visualScore * weights.visual;
       totalWeight += weights.visual;
     }
-    const ensemble = totalWeight > 0 ? Number((weightedSum / totalWeight).toFixed(3)) : 0;
+    const baseEnsemble = totalWeight > 0 ? weightedSum / totalWeight : 0;
+    const ensemble = Number(
+      Math.max(
+        baseEnsemble,
+        nlpScore >= 0.65 && indicators.length > 0 ? nlpScore * 0.94 : 0,
+        urlScore >= 0.68 ? urlScore * 0.95 : 0
+      ).toFixed(3)
+    );
 
     const isThreat = ensemble >= 0.58 || urlScore >= 0.7 || nlpScore >= 0.72;
     const severity: 'critical' | 'high' | 'medium' | 'low' =
@@ -927,6 +930,19 @@ export class PhishingDetectionStore {
         category,
       });
       if (this.threats.length > 100) this.threats.pop();
+      if (targetUrl) {
+        this.recordDetectedDomainIOC(targetUrl, {
+          threatType:
+            threatType === 'url_spoofing'
+              ? 'Malicious URL Spoofing'
+              : threatType === 'brand_impersonation'
+                ? 'Brand Impersonation'
+                : 'Phishing Campaign',
+          severity,
+          confidence: Math.round(confidence * 100),
+          pattern: indicators.join(', ') || undefined,
+        });
+      }
     }
 
     this.detectionCache.set(cacheKey, {
@@ -981,6 +997,10 @@ export class PhishingDetectionStore {
         nlpScore += 0.22;
         indicators.push('credential_solicitation');
       }
+      if (hasBecFinancialCoercion(textContent)) {
+        nlpScore += 0.56;
+        indicators.push('bec_financial_lure');
+      }
       if (/reply-to:|spf=fail|dkim=fail|dmarc=fail|return-path:/i.test(textContent)) {
         nlpScore += 0.25;
         indicators.push('email_header_auth_mismatch');
@@ -1006,29 +1026,61 @@ export class PhishingDetectionStore {
       if (textContent && mode !== 'urls' && urlScore >= 0.3) {
         nlpScore = Math.min(0.99, nlpScore + 0.1);
       }
+      if (urlAnalysis.indicators.includes('url_shortener_redirect') && nlpScore >= 0.25) {
+        nlpScore = Math.min(0.99, nlpScore + 0.28);
+        indicators.push('smishing_shortener_lure');
+      }
     }
 
     if (mode === 'script' || /<script|eval\(|atob\(|invoke-expression|powershell|document\.write\(/i.test(textContent)) {
       let sScore = 0.05;
-      if (/eval\s*\(\s*(?:atob|unescape|decodeURIComponent)|Function\s*\(/i.test(textContent)) {
-        sScore += 0.45;
+      if (/(?:eval|document\.write)\s*\(\s*(?:atob|unescape|decodeURIComponent)|Function\s*\(/i.test(textContent)) {
+        sScore += 0.68;
         indicators.push('obfuscated_eval_execution');
       }
-      if (/powershell|invoke-expression|\biex\b|-enc(?:odedcommand)?|cmd\.exe|wscript|mshta/i.test(textContent)) {
-        sScore += 0.45;
+      if (
+        /invoke-expression|\biex\b|-enc(?:odedcommand)?|-nop|-w\s+hidden|cmd\.exe\s*\/c|wscript\.shell|mshta\s+http|powershell(?:\.exe)?\s+-/i.test(
+          textContent
+        )
+      ) {
+        sScore += 0.72;
+        indicators.push('suspicious_shell_payload');
+      } else if (mode === 'script' && /\b(?:powershell|cmd\.exe|wscript|mshta)\b/i.test(textContent)) {
+        sScore += 0.35;
         indicators.push('suspicious_shell_payload');
       }
+      const hasOfficialFetchOnly =
+        extractedUrls.length > 0 &&
+        extractedUrls.every((u) => {
+          try {
+            return isOfficialAnyBrandHost(new URL(u).hostname.toLowerCase());
+          } catch {
+            return false;
+          }
+        });
+      const hasKeyloggerOrCookieTheft =
+        /keylogger|keydown|document\.cookie/i.test(textContent) &&
+        /(?:fetch|xmlhttprequest|sendbeacon|new\s+image)\s*\(/i.test(textContent);
       const hasExternalExfil =
-        (/(?:fetch|xmlhttprequest|sendbeacon|new\s+image)\s*[\s\S]{0,120}https?:\/\//i.test(textContent) ||
-          /document\.cookie/i.test(textContent)) &&
-        /password|token|cookie|keylogger|keydown|passwd/i.test(textContent);
-      const hasExternalFormPost = /<form[^>]*action\s*=\s*['"]https?:\/\/[^'"]+['"]/i.test(textContent);
+        hasKeyloggerOrCookieTheft ||
+        (!hasOfficialFetchOnly &&
+          /(?:fetch|xmlhttprequest|sendbeacon|new\s+image)\s*[\s\S]{0,120}https?:\/\//i.test(textContent) &&
+          /\b(?:password|passwd|cookie|seed|cvv)\b/i.test(textContent));
+      const formMatch = textContent.match(/<form[^>]*action\s*=\s*['"](https?:\/\/[^'"]+)['"]/i);
+      let hasExternalFormPost = false;
+      if (formMatch) {
+        try {
+          hasExternalFormPost = !isOfficialAnyBrandHost(new URL(formMatch[1]).hostname.toLowerCase());
+        } catch {
+          hasExternalFormPost = true;
+        }
+      }
       if (hasExternalExfil || hasExternalFormPost) {
-        sScore += 0.4;
+        sScore += 0.62;
         indicators.push('credential_exfiltration_hook');
       }
       if (/blob:|createobjecturl|<iframe[^>]*hidden|display\s*:\s*none/i.test(textContent)) {
-        sScore += 0.3;
+        sScore += 0.55;
         indicators.push('html_smuggling_pattern');
       }
       scriptScore = Math.min(0.99, Number(sScore.toFixed(3)));
@@ -1065,13 +1117,23 @@ export class PhishingDetectionStore {
     }
 
     const active = [
-      { score: nlpScore, weight: 0.35 },
+      ...(mode === 'script' && scriptScore >= 0.4
+        ? []
+        : [{ score: nlpScore, weight: 0.35 }]),
       { score: urlScore, weight: 0.35 },
-      { score: scriptScore, weight: 0.35 },
-      { score: visualScore, weight: 0.2 },
+      { score: scriptScore, weight: 0.45 },
+      ...(visualScore >= 0.3 ? [{ score: visualScore, weight: 0.2 }] : []),
     ].filter((x) => x.score > 0);
     const totalW = active.reduce((s, x) => s + x.weight, 0);
-    const ensemble = totalW > 0 ? Number((active.reduce((s, x) => s + x.score * x.weight, 0) / totalW).toFixed(3)) : 0;
+    const baseEnsemble = totalW > 0 ? active.reduce((s, x) => s + x.score * x.weight, 0) / totalW : 0;
+    const ensemble = Number(
+      Math.max(
+        baseEnsemble,
+        nlpScore >= 0.62 && indicators.length > 0 ? nlpScore * 0.94 : 0,
+        scriptScore >= 0.65 ? scriptScore * 0.96 : 0,
+        urlScore >= 0.68 ? urlScore * 0.95 : 0
+      ).toFixed(3)
+    );
 
     return {
       scores: {
@@ -1138,7 +1200,54 @@ export class PhishingDetectionStore {
         category,
       });
       if (this.threats.length > 100) this.threats.pop();
+
+      const extractedFromTarget = this.extractUrls(params.targetLabel)[0] || params.targetLabel;
+      if (extractedFromTarget && (extractedFromTarget.includes('.') || extractedFromTarget.startsWith('http'))) {
+        this.recordDetectedDomainIOC(extractedFromTarget, {
+          threatType: typeLabel,
+          severity,
+          confidence: Math.round(params.confidence * 100),
+          pattern: params.indicators.join(', ') || undefined,
+        });
+      }
     }
+  }
+
+  private recordDetectedDomainIOC(
+    rawTarget: string,
+    info: {
+      threatType: string;
+      severity: 'critical' | 'high' | 'medium' | 'low';
+      confidence: number;
+      pattern?: string;
+    }
+  ) {
+    const domain = normalizeHostOrDomain(rawTarget);
+    if (!domain || !domain.includes('.') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(domain)) {
+      return;
+    }
+    if (isOfficialAnyBrandHost(domain)) {
+      return;
+    }
+    this.reportIOC({
+      iocType: 'domain',
+      iocValue: domain,
+      threatType: info.threatType,
+      severity: info.severity,
+      confidence: Math.min(99, Math.max(50, info.confidence)),
+      metadata: info.pattern ? { pattern: info.pattern, source: 'Multimodal Auto-Intel' } : undefined,
+    });
+    if (info.severity === 'critical' || info.severity === 'high') {
+      this.blockedValues.add(domain);
+    }
+  }
+
+  private isBlocked(value: string): boolean {
+    const raw = value.trim().toLowerCase();
+    if (!raw) return false;
+    if (this.blockedValues.has(raw)) return true;
+    const host = normalizeHostOrDomain(raw);
+    return Boolean(host && this.blockedValues.has(host));
   }
 
   private extractUrls(text: string): string[] {
@@ -1273,17 +1382,35 @@ export class PhishingDetectionStore {
       }
     }
 
+    if (
+      !isOfficialHost &&
+      !/\.(?:edu|gov)$/i.test(host) &&
+      (/(?:verify|secure|signin|login|wallet|billing|support|account|update|m365|o365|pwd|password)[-.].*(?:verify|secure|signin|login|wallet|billing|support|account|update|bank|auth|portal|pwd|password)/i.test(
+        host
+      ))
+    ) {
+      score += 0.36;
+      indicators.push('suspicious_domain_keywords');
+    }
+
     if (parsed.protocol === 'http:') {
       score += 0.16;
       indicators.push('insecure_http_transport');
     }
 
-    if (!isOfficialHost && /\b(?:login|signin|verify|secure|update|wallet|banking|password|auth)\b/i.test(pathAndQuery)) {
+    const hasHighRiskPhishPath =
+      /\b(?:webscr|cmd=_login|verify[-_]?account|confirm[-_]?identity|suspended|unlock[-_]?account)\b|\.(?:php|cgi)\b/i.test(
+        pathAndQuery
+      );
+    const hasGenericAuthPath =
+      /\b(?:login|signin|verify|secure|update|wallet|banking|password|auth)\b/i.test(pathAndQuery);
+
+    if (!isOfficialHost && (hasHighRiskPhishPath || (hasGenericAuthPath && score > 0.1))) {
       score += 0.18;
       indicators.push('suspicious_auth_path');
     }
 
-    if (rawUrl.length > 95 || (rawUrl.match(/%/g) || []).length > 3) {
+    if ((!isOfficialHost && rawUrl.length > 135) || (rawUrl.match(/%/g) || []).length > 4) {
       score += 0.15;
       indicators.push('url_obfuscation');
     }
@@ -1297,15 +1424,83 @@ export class PhishingDetectionStore {
   // ---- Threat Intelligence ----
 
   getMaliciousDomains(limit = 50, offset = 0): MaliciousDomain[] {
-    return this.iocs
-      .filter((i) => i.iocType === 'domain')
+    const severityRank: Record<StoredIOC['severity'], number> = {
+      critical: 4,
+      high: 3,
+      medium: 2,
+      low: 1,
+    };
+
+    const byDomain = new Map<
+      string,
+      {
+        domain: string;
+        severity: StoredIOC['severity'];
+        reports: number;
+        confidence: number;
+        threatType: string;
+        pattern?: string;
+        blocked: boolean;
+        firstSeen: string;
+        lastSeen: string;
+      }
+    >();
+
+    for (const i of this.iocs) {
+      if (i.iocType !== 'domain' && i.iocType !== 'url' && i.iocType !== 'email') {
+        continue;
+      }
+      const domain = normalizeHostOrDomain(i.iocValue);
+      if (!domain || !domain.includes('.')) continue;
+
+      const blocked = this.isBlocked(domain) || this.isBlocked(i.iocValue);
+      const existing = byDomain.get(domain);
+      if (!existing) {
+        byDomain.set(domain, {
+          domain,
+          severity: i.severity,
+          reports: i.sources,
+          confidence: i.confidence,
+          threatType: i.threatType,
+          pattern: typeof i.metadata?.pattern === 'string' ? i.metadata.pattern : undefined,
+          blocked,
+          firstSeen: i.firstSeenAt,
+          lastSeen: i.lastSeenAt,
+        });
+      } else {
+        existing.reports += i.sources;
+        existing.confidence = Math.max(existing.confidence, i.confidence);
+        if (severityRank[i.severity] > severityRank[existing.severity]) {
+          existing.severity = i.severity;
+          existing.threatType = i.threatType;
+        }
+        if (!existing.pattern && typeof i.metadata?.pattern === 'string') {
+          existing.pattern = i.metadata.pattern;
+        }
+        existing.blocked = existing.blocked || blocked;
+        if (new Date(i.lastSeenAt).getTime() > new Date(existing.lastSeen).getTime()) {
+          existing.lastSeen = i.lastSeenAt;
+        }
+        if (new Date(i.firstSeenAt).getTime() < new Date(existing.firstSeen).getTime()) {
+          existing.firstSeen = i.firstSeenAt;
+        }
+      }
+    }
+
+    return Array.from(byDomain.values())
+      .sort((a, b) => new Date(b.lastSeen).getTime() - new Date(a.lastSeen).getTime())
       .slice(offset, offset + limit)
-      .map((i) => ({
-        domain: i.iocValue,
-        reputation: i.severity === 'critical' || i.severity === 'high' ? 'Malicious' : 'Suspicious',
-        reports: i.sources,
-        firstSeen: i.firstSeenAt,
-        lastSeen: i.lastSeenAt,
+      .map((d) => ({
+        domain: d.domain,
+        reputation: d.severity === 'critical' || d.severity === 'high' ? 'Malicious' : 'Suspicious',
+        reports: d.reports,
+        severity: d.severity,
+        confidence: d.confidence,
+        threatType: d.threatType,
+        pattern: d.pattern,
+        blocked: d.blocked,
+        firstSeen: d.firstSeen,
+        lastSeen: d.lastSeen,
       }));
   }
 
@@ -1360,39 +1555,195 @@ export class PhishingDetectionStore {
 
   checkIOC(iocType: StoredIOC['iocType'], iocValue: string, enrich = false) {
     const needle = iocValue.trim().toLowerCase();
-    const match = this.iocs.find(
-      (i) =>
-        i.iocValue.toLowerCase() === needle &&
-        (i.iocType === iocType || needle.includes(i.iocValue.toLowerCase()))
+    const isHostBased = iocType === 'domain' || iocType === 'url' || iocType === 'email';
+    const needleHost = isHostBased ? normalizeHostOrDomain(needle) : '';
+
+    // 1. Exact IOC value match first
+    let match = this.iocs.find(
+      (i) => i.iocValue.toLowerCase() === needle && i.iocType === iocType
     );
 
+    // 2. Exact value across any compatible type
     if (!match) {
-      return { found: false };
+      match = this.iocs.find((i) => i.iocValue.toLowerCase() === needle);
     }
 
-    const response: any = {
-      found: true,
-      ioc: {
-        iocValue: match.iocValue,
-        iocType: match.iocType,
-        severity: match.severity,
-        threatType: match.threatType,
+    // 3. Normalized domain/host cross-match (e.g. URL <-> Domain <-> Email domain)
+    if (!match && needleHost) {
+      match = this.iocs.find((i) => {
+        if (i.iocType !== 'domain' && i.iocType !== 'url' && i.iocType !== 'email') {
+          return false;
+        }
+        const storedHost = normalizeHostOrDomain(i.iocValue);
+        if (!storedHost) return false;
+        return (
+          storedHost === needleHost ||
+          matchesDomainOrSubdomain(needleHost, storedHost)
+        );
+      });
+    }
+
+    if (match) {
+      const blocked = this.isBlocked(match.iocValue) || (needleHost ? this.isBlocked(needleHost) : false);
+      const response: any = {
+        found: true,
+        blocked,
+        ioc: {
+          iocValue: match.iocValue,
+          iocType: match.iocType,
+          severity: match.severity,
+          threatType: match.threatType,
+          confidence: match.confidence,
+          sources: match.sources,
+          firstSeenAt: match.firstSeenAt,
+          lastSeenAt: match.lastSeenAt,
+        },
         confidence: match.confidence,
-      },
-      confidence: match.confidence,
+        assessment: {
+          verdict: 'malicious' as const,
+          riskScore: match.confidence,
+          summary: `Matched active threat intelligence record (${match.threatType}) across ${match.sources} feed source${match.sources === 1 ? '' : 's'}.`,
+          indicators: [match.threatType, ...(match.metadata?.pattern ? [String(match.metadata.pattern)] : [])],
+          normalizedDomain: needleHost || undefined,
+          officialBrand: false,
+        },
+      };
+
+      if (enrich) {
+        response.enrichment = {
+          sourcesCount: match.sources,
+          firstSeenAt: match.firstSeenAt,
+          lastSeenAt: match.lastSeenAt,
+          normalizedDomain: needleHost || undefined,
+          blocked,
+          ...(match.metadata || {}),
+          feeds: ['PhishTank', 'MISP', 'AlienVault OTX'].slice(0, Math.min(3, match.sources)),
+        };
+      }
+
+      return response;
+    }
+
+    // 4. Not in database: provide live heuristic & domain reputation assessment
+    let assessment: {
+      verdict: 'malicious' | 'suspicious' | 'clean' | 'unknown';
+      riskScore: number;
+      summary: string;
+      indicators: string[];
+      normalizedDomain?: string;
+      officialBrand?: boolean;
     };
 
-    if (enrich) {
-      response.enrichment = {
-        sourcesCount: match.sources,
-        firstSeenAt: match.firstSeenAt,
-        lastSeenAt: match.lastSeenAt,
-        ...(match.metadata || {}),
-        feeds: ['PhishTank', 'MISP', 'AlienVault OTX'].slice(0, Math.min(3, match.sources)),
+    if (isHostBased && needleHost && needleHost.includes('.')) {
+      const candidateUrl =
+        iocType === 'url' && /^https?:\/\//i.test(needle)
+          ? needle
+          : `https://${needleHost}`;
+      const officialBrand = isOfficialAnyBrandHost(needleHost);
+      const urlCheck = this.analyzeUrlFeatures(candidateUrl);
+      const riskScore = officialBrand ? 4 : Math.round(urlCheck.score * 100);
+      const indicators = officialBrand ? [] : urlCheck.indicators;
+      const verdict: 'malicious' | 'suspicious' | 'clean' = officialBrand
+        ? 'clean'
+        : riskScore >= 60
+          ? 'malicious'
+          : riskScore >= 25
+            ? 'suspicious'
+            : 'clean';
+
+      const summary = officialBrand
+        ? `Verified official domain (${needleHost}). Not flagged in the IOC database and no phishing indicators detected.`
+        : verdict === 'malicious'
+          ? `Not yet listed in the local IOC database, but live domain analysis detected high-risk phishing signals (${indicators.join(', ') || 'suspicious domain pattern'}).`
+          : verdict === 'suspicious'
+            ? `Not listed in the IOC database, but live heuristics flagged moderate risk signals (${indicators.join(', ') || 'unusual domain structure'}).`
+            : `Not listed in the IOC database and no malicious domain heuristics were triggered for ${needleHost}.`;
+
+      assessment = {
+        verdict,
+        riskScore,
+        summary,
+        indicators,
+        normalizedDomain: needleHost,
+        officialBrand,
+      };
+    } else if (iocType === 'filename') {
+      const riskyExt = /\.(?:exe|scr|bat|cmd|ps1|vbs|js|hta|html|iso|lnk)$/i.test(needle);
+      assessment = {
+        verdict: riskyExt ? 'suspicious' : 'unknown',
+        riskScore: riskyExt ? 58 : 10,
+        summary: riskyExt
+          ? 'Not in the IOC database, but the file extension is commonly associated with payload delivery or HTML smuggling.'
+          : 'Filename is not currently listed in our threat database.',
+        indicators: riskyExt ? ['high_risk_executable_or_smuggling_extension'] : [],
+      };
+    } else if (iocType === 'ip') {
+      const isPrivateIp = /^(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(needle);
+      assessment = {
+        verdict: isPrivateIp ? 'clean' : 'unknown',
+        riskScore: isPrivateIp ? 5 : 15,
+        summary: isPrivateIp
+          ? 'Private/local RFC1918 IP address — not listed as an external threat indicator.'
+          : 'IP address is not currently listed in our threat intelligence feeds.',
+        indicators: [],
+      };
+    } else {
+      assessment = {
+        verdict: 'unknown',
+        riskScore: 10,
+        summary: 'File hash is not currently listed in our threat intelligence feeds.',
+        indicators: [],
       };
     }
 
-    return response;
+    return {
+      found: false,
+      blocked: false,
+      assessment,
+      enrichment: enrich
+        ? {
+            databaseMatch: false,
+            liveHeuristicChecked: true,
+            checkedAt: new Date().toISOString(),
+            ...assessment,
+          }
+        : undefined,
+    };
+  }
+
+  blockIOC(iocValue: string, iocType?: StoredIOC['iocType'], threatType?: string) {
+    const cleaned = iocValue.trim();
+    const lower = cleaned.toLowerCase();
+    const normalizedHost = normalizeHostOrDomain(cleaned);
+    if (lower) this.blockedValues.add(lower);
+    if (normalizedHost) this.blockedValues.add(normalizedHost);
+
+    const inferredType: StoredIOC['iocType'] =
+      iocType ||
+      (cleaned.startsWith('http://') || cleaned.startsWith('https://')
+        ? 'url'
+        : cleaned.includes('@')
+          ? 'email'
+          : /^\d{1,3}(?:\.\d{1,3}){3}$/.test(cleaned)
+            ? 'ip'
+            : 'domain');
+
+    const stored = this.reportIOC({
+      iocType: inferredType,
+      iocValue: cleaned,
+      threatType: threatType || 'Blocked Malicious Indicator',
+      severity: 'high',
+      confidence: 92,
+      metadata: {
+        pattern: 'SOC Blocklist Enforcement',
+        blockedAt: new Date().toISOString(),
+      },
+    });
+
+    return {
+      blocked: true,
+      ioc: stored,
+    };
   }
 
   bulkCheckIOCs(items: Array<{ iocType: StoredIOC['iocType']; iocValue: string }>) {
@@ -1623,180 +1974,6 @@ export class PhishingDetectionStore {
       lastSyncAt: this.lastSyncAt,
       activeFeeds: this.feeds.filter((f) => f.isActive).length,
       totalFeeds: this.feeds.length,
-    };
-  }
-
-  // ---- Sandbox Analysis ----
-
-  submitSandboxFile(filename: string, buffer: Buffer, onComplete?: (analysis: StoredSandboxAnalysis) => void): StoredSandboxAnalysis {
-    const analysisId = `sbx-${crypto.randomUUID()}`;
-    const now = new Date().toISOString();
-    const ext = filename.split('.').pop()?.toLowerCase() || '';
-    const textPreview = buffer.toString('utf8', 0, Math.min(buffer.length, 4096));
-    const suspiciousFile =
-      ['exe', 'scr', 'bat', 'cmd', 'ps1', 'vbs', 'js', 'hta', 'html'].includes(ext) ||
-      /<script|<form|eval\(|atob\(|powershell|cmd\.exe|password/i.test(textPreview);
-
-    const analysis: StoredSandboxAnalysis = {
-      analysis_id: analysisId,
-      status: 'pending',
-      analysis_type: 'file',
-      target_name: filename,
-      submitted_at: now,
-      sandbox_provider: 'integrated-behavioral-sandbox',
-      sandbox_job_id: `job-${Date.now()}`,
-    };
-    this.sandboxAnalyses.set(analysisId, analysis);
-
-    setTimeout(() => {
-      const item = this.sandboxAnalyses.get(analysisId);
-      if (item) {
-        item.status = 'running';
-        item.started_at = new Date().toISOString();
-      }
-    }, 600);
-
-    setTimeout(() => {
-      const item = this.sandboxAnalyses.get(analysisId);
-      if (!item) return;
-      item.status = 'completed';
-      item.completed_at = new Date().toISOString();
-      const threatId = suspiciousFile ? `thr-${Date.now()}` : undefined;
-      if (suspiciousFile && threatId) {
-        item.threat_id = threatId;
-        item.threat = {
-          id: threatId,
-          threat_type: ext === 'html' ? 'html_smuggling' : 'malicious_payload',
-          severity: 'high',
-          confidence_score: 0.91,
-        };
-      }
-      item.results = {
-        summary: suspiciousFile
-          ? `Dynamic detonation of "${filename}" (${buffer.length} bytes) revealed suspicious scripting/executable patterns and attempted external callback behavior.`
-          : `Static and dynamic inspection of "${filename}" (${buffer.length} bytes) completed with no malicious behavioral indicators.`,
-        malicious: suspiciousFile,
-        score: suspiciousFile ? 88 : 8,
-        network: {
-          connections: suspiciousFile
-            ? [{ destination: '185.220.101.47', port: 443, protocol: 'HTTPS', reputation: 'malicious' }]
-            : [],
-        },
-        filesystem: [
-          { path: `/tmp/sandbox/sample/${filename}`, action: 'inspected' },
-          ...(suspiciousFile ? [{ path: `/tmp/sandbox/dropped_payload.bin`, action: 'created' }] : []),
-        ],
-        processes: [
-          { name: 'sandbox-detonator', pid: 5012, command: `--inspect ${filename}` },
-          ...(suspiciousFile ? [{ name: 'child-script-host', pid: 5048, command: '--encoded-stage2' }] : []),
-        ],
-      };
-      onComplete?.(item);
-    }, 2200);
-
-    return analysis;
-  }
-
-  submitSandboxURL(url: string, onComplete?: (analysis: StoredSandboxAnalysis) => void): StoredSandboxAnalysis {
-    const analysisId = `sbx-${crypto.randomUUID()}`;
-    const now = new Date().toISOString();
-    const urlCheck = this.analyzeUrlFeatures(url);
-    const malicious = urlCheck.score >= 0.55;
-
-    const analysis: StoredSandboxAnalysis = {
-      analysis_id: analysisId,
-      status: 'pending',
-      analysis_type: 'url',
-      target_name: url,
-      submitted_at: now,
-      sandbox_provider: 'integrated-behavioral-sandbox',
-      sandbox_job_id: `job-${Date.now()}`,
-    };
-    this.sandboxAnalyses.set(analysisId, analysis);
-
-    setTimeout(() => {
-      const item = this.sandboxAnalyses.get(analysisId);
-      if (item) {
-        item.status = 'running';
-        item.started_at = new Date().toISOString();
-      }
-    }, 600);
-
-    setTimeout(() => {
-      const item = this.sandboxAnalyses.get(analysisId);
-      if (!item) return;
-      item.status = 'completed';
-      item.completed_at = new Date().toISOString();
-      let host = url;
-      try {
-        host = new URL(url).hostname;
-      } catch {
-        // ignore
-      }
-      if (malicious) {
-        const threatId = `thr-${Date.now()}`;
-        item.threat_id = threatId;
-        item.threat = {
-          id: threatId,
-          threat_type: 'url_spoofing',
-          severity: urlCheck.score >= 0.8 ? 'critical' : 'high',
-          confidence_score: Number(urlCheck.score.toFixed(2)),
-        };
-      }
-      item.results = {
-        summary: malicious
-          ? `Headless browser sandbox detected suspicious DOM credential harvesting and URL indicators (${urlCheck.indicators.join(', ')}) on ${host}.`
-          : `Headless browser sandbox rendered ${url} cleanly with valid navigation behavior and no credential-harvesting forms detected.`,
-        malicious,
-        score: Math.round(urlCheck.score * 100),
-        network: {
-          connections: [
-            {
-              destination: host,
-              port: url.startsWith('https') ? 443 : 80,
-              protocol: url.startsWith('https') ? 'HTTPS' : 'HTTP',
-              reputation: malicious ? 'malicious' : 'clean',
-            },
-          ],
-          dns_queries: [host],
-        },
-        filesystem: [{ path: '/tmp/sandbox/dom_render_capture.html', action: 'created' }],
-        processes: [
-          { name: 'chromium-headless', pid: 6102, command: `--headless ${url}` },
-          { name: 'cnn-visual-inspector', pid: 6119, command: '--brand-check' },
-        ],
-      };
-      onComplete?.(item);
-    }, 2200);
-
-    return analysis;
-  }
-
-  getSandboxAnalysis(id: string): StoredSandboxAnalysis | undefined {
-    return this.sandboxAnalyses.get(id);
-  }
-
-  listSandboxAnalyses(page = 1, limit = 20) {
-    const all = Array.from(this.sandboxAnalyses.values()).sort(
-      (a, b) => new Date(b.submitted_at).getTime() - new Date(a.submitted_at).getTime()
-    );
-    const total = all.length;
-    const skip = (page - 1) * limit;
-    return {
-      analyses: all.slice(skip, skip + limit).map((a) => ({
-        analysis_id: a.analysis_id,
-        status: a.status,
-        analysis_type: a.analysis_type,
-        submitted_at: a.submitted_at,
-        completed_at: a.completed_at,
-        threat_id: a.threat_id,
-      })),
-      pagination: {
-        page,
-        limit,
-        total,
-        total_pages: Math.max(1, Math.ceil(total / limit)),
-      },
     };
   }
 }

@@ -24,10 +24,21 @@ export function ApiSettings() {
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
+      const browserIsLocalhost =
+        window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
       const storedKey = localStorage.getItem('api_key')
       if (storedKey) setApiKey(storedKey)
       const storedUrl = localStorage.getItem('api_url')
-      if (storedUrl) setApiUrl(storedUrl)
+      if (storedUrl) {
+        const pointsLocalhost =
+          storedUrl.includes('localhost') || storedUrl.includes('127.0.0.1')
+        if (browserIsLocalhost || !pointsLocalhost) {
+          setApiUrl(storedUrl)
+        } else {
+          localStorage.removeItem('api_url')
+          setApiUrl(window.location.origin)
+        }
+      }
       const storedWs = localStorage.getItem('ws_url')
       if (storedWs) setWsUrl(storedWs)
       const storedOrg = localStorage.getItem('organization_id')
@@ -38,7 +49,12 @@ export function ApiSettings() {
   const handleSave = () => {
     if (typeof window !== 'undefined') {
       localStorage.setItem('api_key', apiKey)
-      localStorage.setItem('api_url', apiUrl.trim() || DEFAULT_API_URL)
+      const trimmedUrl = apiUrl.trim()
+      if (trimmedUrl && trimmedUrl !== window.location.origin) {
+        localStorage.setItem('api_url', trimmedUrl)
+      } else {
+        localStorage.removeItem('api_url')
+      }
       if (wsUrl.trim()) {
         localStorage.setItem('ws_url', wsUrl.trim())
       } else {
@@ -51,7 +67,7 @@ export function ApiSettings() {
       }
       toast({
         title: 'Settings Saved',
-        description: 'API settings saved. Refresh the page for URL changes to take effect.',
+        description: 'API settings saved.',
       })
     }
   }
@@ -89,11 +105,11 @@ export function ApiSettings() {
               type="url"
               value={apiUrl}
               onChange={(e) => setApiUrl(e.target.value)}
-              placeholder="http://localhost:3000"
+              placeholder={DEFAULT_API_URL}
             />
           </div>
           <p className="text-xs text-muted-foreground">
-            Backend API gateway or detection API URL (e.g. http://localhost:3000)
+            Backend API URL (defaults to active server origin)
           </p>
         </div>
 

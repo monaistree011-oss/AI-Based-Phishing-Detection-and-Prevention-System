@@ -5,17 +5,31 @@ export interface IOCCheckRequest {
   iocValue: string;
 }
 
+export interface IOCAssessment {
+  verdict: 'malicious' | 'suspicious' | 'clean' | 'unknown';
+  riskScore: number;
+  summary: string;
+  indicators: string[];
+  normalizedDomain?: string;
+  officialBrand?: boolean;
+}
+
 export interface IOCCheckResponse {
   found: boolean;
+  blocked?: boolean;
   ioc?: {
     iocValue: string;
     iocType: string;
     severity: 'critical' | 'high' | 'medium' | 'low';
     threatType?: string;
     confidence?: number;
+    sources?: number;
+    firstSeenAt?: string;
+    lastSeenAt?: string;
   };
   confidence?: number;
   enrichment?: any;
+  assessment?: IOCAssessment;
 }
 
 export interface IOCBulkCheckRequest {
@@ -119,4 +133,19 @@ export async function reportIOC(request: IOCReportRequest): Promise<any> {
  */
 export async function getIOCStats(): Promise<IOCStats> {
   return apiGet<IOCStats>('/api/v1/ioc/stats');
+}
+
+/**
+ * Block an IOC or malicious domain
+ */
+export async function blockIOC(
+  iocValue: string,
+  iocType?: IOCCheckRequest['iocType'],
+  threatType?: string
+): Promise<{ blocked: boolean; ioc: any }> {
+  return apiPost<{ blocked: boolean; ioc: any }>('/api/v1/ioc/block', {
+    iocValue,
+    iocType,
+    threatType,
+  });
 }

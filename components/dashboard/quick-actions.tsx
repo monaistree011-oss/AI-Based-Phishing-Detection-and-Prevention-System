@@ -1,6 +1,6 @@
 'use client'
 
-import { Search, LinkIcon, FileText, FlaskConical, Database, Image as ImageIcon } from 'lucide-react'
+import { Search, LinkIcon, FileText, Database, Image as ImageIcon } from 'lucide-react'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { useRouter } from 'next/navigation'
@@ -38,13 +38,6 @@ export function QuickActions() {
       color: 'text-orange-600',
     },
     {
-      icon: FlaskConical,
-      label: 'Sandbox Analysis',
-      description: 'Submit for analysis',
-      path: '/sandbox',
-      color: 'text-accent',
-    },
-    {
       icon: Database,
       label: 'Check IOC',
       description: 'Verify indicator',
@@ -57,7 +50,7 @@ export function QuickActions() {
     <Card>
       <CardContent className="pt-6">
         <h3 className="text-lg font-semibold mb-4">Quick Actions</h3>
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
           {actions.map((action) => {
             const Icon = action.icon
             return (

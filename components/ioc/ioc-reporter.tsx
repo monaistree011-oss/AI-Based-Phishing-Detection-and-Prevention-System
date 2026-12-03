@@ -25,7 +25,11 @@ const iocReportSchema = z.object({
 
 type IOCReportFormData = z.infer<typeof iocReportSchema>
 
-export function IOCReporter() {
+interface IOCReporterProps {
+  onDatabaseUpdated?: () => void
+}
+
+export function IOCReporter({ onDatabaseUpdated }: IOCReporterProps = {}) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState(false)
@@ -42,6 +46,8 @@ export function IOCReporter() {
     resolver: zodResolver(iocReportSchema),
     defaultValues: {
       iocType: 'domain',
+      iocValue: '',
+      threatType: '',
       severity: 'medium',
       confidence: 70,
     },
@@ -54,16 +60,23 @@ export function IOCReporter() {
       setSuccess(false)
       await reportIOC({
         iocType: data.iocType,
-        iocValue: data.iocValue,
-        threatType: data.threatType,
+        iocValue: data.iocValue.trim(),
+        threatType: data.threatType?.trim() || undefined,
         severity: data.severity,
         confidence: data.confidence,
       })
       setSuccess(true)
-      reset()
+      onDatabaseUpdated?.()
+      reset({
+        iocType: data.iocType,
+        iocValue: '',
+        threatType: '',
+        severity: 'medium',
+        confidence: 70,
+      })
       toast({
         title: 'IOC Reported',
-        description: 'The IOC has been successfully reported to the threat intelligence database.',
+        description: 'The IOC has been added to the threat intelligence database and domain watchlist.',
       })
     } catch (err: any) {
       setError(err.message || 'Failed to report IOC')

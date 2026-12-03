@@ -54,6 +54,11 @@ export interface MaliciousDomain {
   domain: string;
   reputation: 'Malicious' | 'Suspicious' | 'Clean';
   reports: number;
+  severity?: 'critical' | 'high' | 'medium' | 'low';
+  confidence?: number;
+  threatType?: string;
+  pattern?: string;
+  blocked?: boolean;
   firstSeen?: string;
   lastSeen?: string;
 }

@@ -4,29 +4,44 @@ import { useEffect, useRef, useState, useCallback } from 'react';
 import { io, Socket } from 'socket.io-client';
 import { LiveEvent } from '@/lib/types/api';
 
-// Socket.io uses HTTP/HTTPS URLs, not ws:// URLs - it auto-upgrades to WebSocket
-// Runtime URLs from localStorage override build-time NEXT_PUBLIC_*
 const DEFAULT_API_URL =
   process.env.NEXT_PUBLIC_API_URL ||
   (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000');
 const DEFAULT_WS_URL = process.env.NEXT_PUBLIC_WS_URL || DEFAULT_API_URL;
 
-function getRuntimeWsUrl(wsUrlOverride?: string): string {
-  if (typeof window !== 'undefined') {
-    const stored = localStorage.getItem('ws_url');
-    if (stored?.trim()) return stored.trim();
-    const apiUrl = localStorage.getItem('api_url');
-    if (apiUrl?.trim()) return apiUrl.trim(); // WS typically same as API
+function isLocalhostUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  } catch {
+    return false;
   }
-  return wsUrlOverride || DEFAULT_WS_URL;
+}
+
+export function getRuntimeWsUrl(wsUrlOverride?: string): string {
+  if (wsUrlOverride?.trim()) return wsUrlOverride.trim();
+  if (typeof window !== 'undefined') {
+    const browserIsLocalhost =
+      window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+    const storedWs = localStorage.getItem('ws_url')?.trim();
+    if (storedWs && (browserIsLocalhost || !isLocalhostUrl(storedWs))) {
+      return storedWs;
+    }
+    const storedApi = localStorage.getItem('api_url')?.trim();
+    if (storedApi && (browserIsLocalhost || !isLocalhostUrl(storedApi))) {
+      return storedApi;
+    }
+    return window.location.origin;
+  }
+  return DEFAULT_WS_URL;
 }
 
 interface UseWebSocketOptions {
   autoConnect?: boolean;
   organizationId?: string;
   apiKey?: string;
-  /** Override WebSocket URL (default: localStorage ws_url or api_url) */
   wsUrl?: string;
+  paused?: boolean;
   onConnect?: () => void;
   onDisconnect?: () => void;
   onError?: (error: Error) => void;
@@ -35,25 +50,40 @@ interface UseWebSocketOptions {
 interface UseWebSocketReturn {
   socket: Socket | null;
   isConnected: boolean;
+  connectionError: string | null;
+  transport: string | null;
   events: LiveEvent[];
   connect: () => void;
   disconnect: () => void;
   subscribe: (organizationId: string) => void;
   unsubscribe: (organizationId: string) => void;
   clearEvents: () => void;
+  refreshHistory: () => Promise<void>;
 }
 
-// Simple logger for client-side (console in development)
-const logger = {
-  debug: (...args: any[]) => {
-    if (process.env.NODE_ENV === 'development') {
-      console.debug('[WebSocket]', ...args);
+function normalizeLiveEvent(raw: any, fallbackType: LiveEvent['type'] = 'detection'): LiveEvent {
+  const rawType = String(raw?.type || fallbackType) as LiveEvent['type'];
+  return {
+    id: String(raw?.id || `${rawType}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`),
+    type: rawType,
+    message: String(raw?.message || raw?.title || `Event: ${rawType}`),
+    timestamp: raw?.timestamp ? new Date(raw.timestamp) : new Date(),
+    data: raw?.data ?? raw,
+  };
+}
+
+function mergeUniqueEvents(incoming: LiveEvent[], existing: LiveEvent[]): LiveEvent[] {
+  const seen = new Set<string>();
+  const merged: LiveEvent[] = [];
+  for (const evt of [...incoming, ...existing]) {
+    if (!seen.has(evt.id)) {
+      seen.add(evt.id);
+      merged.push(evt);
     }
-  },
-  error: (...args: any[]) => {
-    console.error('[WebSocket]', ...args);
-  },
-};
+  }
+  merged.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  return merged.slice(0, 100);
+}
 
 export function useWebSocket(options: UseWebSocketOptions = {}): UseWebSocketReturn {
   const {
@@ -61,205 +91,182 @@ export function useWebSocket(options: UseWebSocketOptions = {}): UseWebSocketRet
     organizationId,
     apiKey,
     wsUrl,
+    paused = false,
     onConnect,
     onDisconnect,
     onError,
   } = options;
 
   const [isConnected, setIsConnected] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [transport, setTransport] = useState<string | null>(null);
   const [events, setEvents] = useState<LiveEvent[]>([]);
+
   const socketRef = useRef<Socket | null>(null);
-  const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  const reconnectAttempts = useRef(0);
-  const maxReconnectAttempts = 5;
-  const baseDelay = 1000; // Start with 1 second
+  const pausedRef = useRef(paused);
+  const onConnectRef = useRef(onConnect);
+  const onDisconnectRef = useRef(onDisconnect);
+  const onErrorRef = useRef(onError);
+
+  pausedRef.current = paused;
+  onConnectRef.current = onConnect;
+  onDisconnectRef.current = onDisconnect;
+  onErrorRef.current = onError;
+
+  const pushEvent = useCallback((event: LiveEvent) => {
+    if (pausedRef.current) return;
+    setEvents((prev) => mergeUniqueEvents([event], prev));
+  }, []);
+
+  const refreshHistory = useCallback(async () => {
+    try {
+      const base = getRuntimeWsUrl(wsUrl).replace(/\/$/, '');
+      const res = await fetch(`${base}/api/v1/monitoring/events`, {
+        headers: { 'Content-Type': 'application/json' },
+      });
+      if (!res.ok) return;
+      const body = await res.json();
+      if (Array.isArray(body?.events)) {
+        const normalized = body.events.map((e: any) => normalizeLiveEvent(e));
+        setEvents((prev) => mergeUniqueEvents(normalized, prev));
+      }
+    } catch {
+      // Ignore silent snapshot errors; WebSocket remains primary stream
+    }
+  }, [wsUrl]);
 
   const connect = useCallback(() => {
-    if (socketRef.current?.connected) {
-      return;
-    }
-
-    // Clean up existing socket if any
     if (socketRef.current) {
+      if (socketRef.current.connected) return;
+      socketRef.current.removeAllListeners();
       socketRef.current.disconnect();
       socketRef.current = null;
     }
 
-    const url = wsUrl ?? getRuntimeWsUrl();
+    const url = getRuntimeWsUrl(wsUrl);
     const socket = io(url, {
+      path: '/socket.io/',
       transports: ['websocket', 'polling'],
       reconnection: true,
-      reconnectionAttempts: maxReconnectAttempts,
-      reconnectionDelay: baseDelay,
-      reconnectionDelayMax: 10000, // Max 10 seconds
+      reconnectionAttempts: 10,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 10000,
       timeout: 20000,
-      // Add authentication headers if API key is provided
-      extraHeaders: apiKey ? {
-        'X-API-Key': apiKey,
-      } : undefined,
-      auth: apiKey ? {
-        apiKey,
-        organizationId,
-      } : organizationId ? {
-        organizationId,
-      } : undefined,
+      auth: apiKey || organizationId ? { apiKey, organizationId } : undefined,
     });
 
     socket.on('connect', () => {
       setIsConnected(true);
-      reconnectAttempts.current = 0;
-      logger.debug('WebSocket connected', { socketId: socket.id });
-      onConnect?.();
+      setConnectionError(null);
+      setTransport(socket.io.engine?.transport?.name || 'websocket');
+      socket.io.engine?.on('upgrade', (upgradedTransport: any) => {
+        setTransport(upgradedTransport?.name || 'websocket');
+      });
+      onConnectRef.current?.();
 
-      // Subscribe to organization if provided
       if (organizationId) {
         socket.emit('subscribe', organizationId);
-        logger.debug('Subscribed to organization', { organizationId });
       }
     });
 
     socket.on('disconnect', (reason) => {
       setIsConnected(false);
-      logger.debug('WebSocket disconnected', { reason });
-      onDisconnect?.();
+      setTransport(null);
+      onDisconnectRef.current?.();
 
-      // If disconnected due to server error, try to reconnect
       if (reason === 'io server disconnect') {
-        // Server disconnected the socket, reconnect manually
         socket.connect();
       }
     });
 
     socket.on('connect_error', (error) => {
-      reconnectAttempts.current++;
-      const errorMessage = error.message || 'Failed to connect to WebSocket server';
-      logger.error('WebSocket connection error', { 
-        attempt: reconnectAttempts.current,
-        maxAttempts: maxReconnectAttempts,
-        error: errorMessage 
-      });
+      const errorMessage = error?.message || 'Failed to connect to monitoring stream';
+      setConnectionError(errorMessage);
+      onErrorRef.current?.(new Error(errorMessage));
+    });
 
-      if (reconnectAttempts.current >= maxReconnectAttempts) {
-        const finalError = new Error(
-          `Failed to connect after ${maxReconnectAttempts} attempts: ${errorMessage}`
-        );
-        onError?.(finalError);
-        // Stop trying to reconnect
-        socket.disconnect();
+    socket.on('monitoring_history', (payload: { events?: any[] }) => {
+      if (Array.isArray(payload?.events)) {
+        const normalized = payload.events.map((e) => normalizeLiveEvent(e));
+        setEvents((prev) => mergeUniqueEvents(normalized, prev));
       }
     });
 
-    // Handle authentication errors
-    socket.on('error', (error: any) => {
-      logger.error('WebSocket error', { error });
-      if (error.message?.includes('authentication') || error.message?.includes('API key')) {
-        onError?.(new Error('WebSocket authentication failed. Please check your API key.'));
-        socket.disconnect();
-      }
-    });
-
-    // Handle subscription confirmations
-    socket.on('subscribed', (data: { organizationId: string }) => {
-      logger.debug('Successfully subscribed', { organizationId: data.organizationId });
-    });
-
-    socket.on('unsubscribed', (data: { organizationId: string }) => {
-      logger.debug('Successfully unsubscribed', { organizationId: data.organizationId });
-    });
-
-    // Listen for threat detection events
     socket.on('threat_detected', (data: any) => {
-      try {
-        const event: LiveEvent = {
-          id: data.id || `threat-${Date.now()}-${Math.random()}`,
-          type: 'threat_detected',
-          message: data.message || data.title || 'Threat detected',
-          timestamp: data.timestamp ? new Date(data.timestamp) : new Date(),
-          data,
-        };
-        setEvents((prev) => [event, ...prev.slice(0, 99)]); // Keep last 100 events
-        logger.debug('Received threat_detected event', { eventId: event.id });
-      } catch (error) {
-        logger.error('Error processing threat_detected event', { error, data });
-      }
+      pushEvent(normalizeLiveEvent({ ...data, type: 'threat_detected' }, 'threat_detected'));
     });
 
     socket.on('url_analyzed', (data: any) => {
-      try {
-        const event: LiveEvent = {
-          id: data.id || `url-${Date.now()}-${Math.random()}`,
-          type: 'detection',
-          message: data.message || `URL analyzed: ${data.url || 'unknown'}`,
-          timestamp: data.timestamp ? new Date(data.timestamp) : new Date(),
-          data,
-        };
-        setEvents((prev) => [event, ...prev.slice(0, 99)]);
-        logger.debug('Received url_analyzed event', { eventId: event.id });
-      } catch (error) {
-        logger.error('Error processing url_analyzed event', { error, data });
-      }
+      pushEvent(
+        normalizeLiveEvent(
+          {
+            ...data,
+            type: 'url_analyzed',
+            message: data?.message || `URL analyzed: ${data?.url || 'unknown'}`,
+          },
+          'url_analyzed'
+        )
+      );
     });
 
     socket.on('email_analyzed', (data: any) => {
-      try {
-        const event: LiveEvent = {
-          id: data.id || `email-${Date.now()}-${Math.random()}`,
-          type: 'detection',
-          message: data.message || 'Email analyzed',
-          timestamp: data.timestamp ? new Date(data.timestamp) : new Date(),
-          data,
-        };
-        setEvents((prev) => [event, ...prev.slice(0, 99)]);
-        logger.debug('Received email_analyzed event', { eventId: event.id });
-      } catch (error) {
-        logger.error('Error processing email_analyzed event', { error, data });
-      }
+      pushEvent(
+        normalizeLiveEvent(
+          {
+            ...data,
+            type: 'email_analyzed',
+            message: data?.message || 'Email analyzed',
+          },
+          'email_analyzed'
+        )
+      );
     });
 
-    // Generic event handler for other events
+    socket.on('blocked', (data: any) => {
+      pushEvent(normalizeLiveEvent({ ...data, type: 'blocked' }, 'blocked'));
+    });
+
+    socket.on('alert', (data: any) => {
+      pushEvent(normalizeLiveEvent({ ...data, type: 'alert' }, 'alert'));
+    });
+
+    socket.on('detection', (data: any) => {
+      pushEvent(normalizeLiveEvent({ ...data, type: 'detection' }, 'detection'));
+    });
+
+    const knownEvents = new Set([
+      'connect',
+      'disconnect',
+      'connect_error',
+      'error',
+      'monitoring_history',
+      'threat_detected',
+      'url_analyzed',
+      'email_analyzed',
+      'blocked',
+      'alert',
+      'detection',
+      'subscribed',
+      'unsubscribed',
+      'pong',
+    ]);
+
     socket.onAny((eventName, data) => {
-      const ignoredEvents = [
-        'connect', 
-        'disconnect', 
-        'connect_error', 
-        'error',
-        'threat_detected', 
-        'url_analyzed', 
-        'email_analyzed',
-        'subscribed',
-        'unsubscribed',
-        'pong'
-      ];
-      
-      if (!ignoredEvents.includes(eventName)) {
-        try {
-          const event: LiveEvent = {
-            id: data.id || `${eventName}-${Date.now()}-${Math.random()}`,
-            type: eventName as LiveEvent['type'],
-            message: data.message || `Event: ${eventName}`,
-            timestamp: data.timestamp ? new Date(data.timestamp) : new Date(),
-            data,
-          };
-          setEvents((prev) => [event, ...prev.slice(0, 99)]);
-          logger.debug('Received generic event', { eventName, eventId: event.id });
-        } catch (error) {
-          logger.error('Error processing generic event', { error, eventName, data });
-        }
+      if (!knownEvents.has(eventName) && data && typeof data === 'object') {
+        pushEvent(normalizeLiveEvent({ ...data, type: eventName }, 'detection'));
       }
     });
 
     socketRef.current = socket;
-  }, [organizationId, apiKey, wsUrl, onConnect, onDisconnect, onError]);
+  }, [organizationId, apiKey, wsUrl, pushEvent]);
 
   const disconnect = useCallback(() => {
     if (socketRef.current) {
+      socketRef.current.removeAllListeners();
       socketRef.current.disconnect();
       socketRef.current = null;
       setIsConnected(false);
-    }
-    if (reconnectTimeoutRef.current) {
-      clearTimeout(reconnectTimeoutRef.current);
-      reconnectTimeoutRef.current = null;
+      setTransport(null);
     }
   }, []);
 
@@ -280,23 +287,26 @@ export function useWebSocket(options: UseWebSocketOptions = {}): UseWebSocketRet
   }, []);
 
   useEffect(() => {
+    refreshHistory();
     if (autoConnect) {
       connect();
     }
-
     return () => {
       disconnect();
     };
-  }, [autoConnect, connect, disconnect]);
+  }, [autoConnect, connect, disconnect, refreshHistory]);
 
   return {
     socket: socketRef.current,
     isConnected,
+    connectionError,
+    transport,
     events,
     connect,
     disconnect,
     subscribe,
     unsubscribe,
     clearEvents,
+    refreshHistory,
   };
 }
